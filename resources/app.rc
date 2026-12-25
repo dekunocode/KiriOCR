@@ -1,7 +1,7 @@
 #pragma code_page(65001)
 #include <winver.h>
 
-1 ICON "snapocr.ico"
+1 ICON "kiriocr.ico"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 0,1,0,0
@@ -17,12 +17,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "deku"
-            VALUE "FileDescription", "SnapOCR - Fast Offline Windows Screen OCR"
+            VALUE "FileDescription", "KiriOCR - Fast Offline Windows Screen OCR"
             VALUE "FileVersion", "0.1.0.0"
-            VALUE "InternalName", "snapocr.exe"
+            VALUE "InternalName", "kiriocr.exe"
             VALUE "LegalCopyright", "Copyright (c) 2026 deku"
-            VALUE "OriginalFilename", "snapocr.exe"
-            VALUE "ProductName", "SnapOCR"
+            VALUE "OriginalFilename", "kiriocr.exe"
+            VALUE "ProductName", "KiriOCR"
             VALUE "ProductVersion", "0.1.0.0"
         END
     END

@@ -244,7 +244,7 @@ fn force_opaque_alpha_rect(pixels: &mut [u32], width: i32, height: i32, rect: Ar
 pub fn pick_region_overlay(hint_text: String) -> Receiver<Option<CaptureRect>> {
     let (tx, rx) = async_channel::bounded(1);
     let _ = std::thread::Builder::new()
-        .name("snapocr-snip".into())
+        .name("kiriocr-snip".into())
         .spawn(move || {
             let res = run_snip_overlay_blocking(hint_text);
             let _ = tx.send_blocking(res);
@@ -721,7 +721,7 @@ fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
     }
 
     static REGISTER_ONCE: Once = Once::new();
-    let class_name: Vec<u16> = std::ffi::OsStr::new("SnapOcrSnipOverlayClass")
+    let class_name: Vec<u16> = std::ffi::OsStr::new("KiriOcrSnipOverlayClass")
         .encode_wide()
         .chain(Some(0))
         .collect();
@@ -839,7 +839,7 @@ impl TrayHotkeyGuard {
         let ja_clone = std::sync::Arc::clone(&is_ja_flag);
 
         let _ = std::thread::Builder::new()
-            .name("snapocr-tray".into())
+            .name("kiriocr-tray".into())
             .spawn(move || {
                 run_tray_hotkey_thread(tx, slot_clone, stopped_clone, ja_clone);
             });
@@ -953,7 +953,7 @@ fn run_tray_hotkey_thread(
     }
 
     unsafe fn load_embedded_tray_icon() -> HICON {
-        // MAKEINTRESOURCEW(1) matching `1 ICON "snapocr.ico"` in resources/app.rc
+        // MAKEINTRESOURCEW(1) matching `1 ICON "kiriocr.ico"` in resources/app.rc
         let icon_res = PCWSTR(std::ptr::without_provenance(1));
         if let Ok(hmodule) = unsafe { GetModuleHandleW(None) } {
             let hinst = HINSTANCE(hmodule.0);
@@ -982,7 +982,7 @@ fn run_tray_hotkey_thread(
             hIcon: unsafe { load_embedded_tray_icon() },
             ..Default::default()
         };
-        let tip = to_wide("SnapOCR (Ctrl+Shift+O)");
+        let tip = to_wide("KiriOCR (Ctrl+Shift+O)");
         let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
         nid.szTip[copy_len] = 0;
@@ -1031,12 +1031,12 @@ fn run_tray_hotkey_thread(
                                 let show_lbl = to_wide(if ja {
                                     "ウィンドウを表示"
                                 } else {
-                                    "Show SnapOCR"
+                                    "Show KiriOCR"
                                 });
                                 let quit_lbl = to_wide(if ja {
-                                    "SnapOCR を終了"
+                                    "KiriOCR を終了"
                                 } else {
-                                    "Quit SnapOCR"
+                                    "Quit KiriOCR"
                                 });
 
                                 let _ = AppendMenuW(
@@ -1131,7 +1131,7 @@ fn run_tray_hotkey_thread(
     }
 
     static TRAY_CLASS_ONCE: Once = Once::new();
-    let class_name = to_wide("SnapOcrTrayHotkeyClass");
+    let class_name = to_wide("KiriOcrTrayHotkeyClass");
 
     let Ok(hmodule) = (unsafe { GetModuleHandleW(None) }) else {
         return;

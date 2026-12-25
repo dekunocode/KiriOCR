@@ -17,9 +17,9 @@ use serde::Deserialize;
 // App-specific update configuration
 // ============================================================================
 pub const REPO_OWNER: &str = "dekunocode";
-pub const REPO_NAME: &str = "SnapOCR";
-pub const ASSET_NAME: &str = "snapocr.exe";
-pub const FALLBACK_URL: &str = "https://inakabito.net/apps/snapocr/";
+pub const REPO_NAME: &str = "KiriOCR";
+pub const ASSET_NAME: &str = "kiriocr.exe";
+pub const FALLBACK_URL: &str = "https://inakabito.net/apps/kiriocr/";
 
 // ============================================================================
 // Shared protocol & safety constants
@@ -364,7 +364,7 @@ pub fn cleanup_old_binary() {
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             let old_path = old_binary_path(&exe_path);
             let _ = std::thread::Builder::new()
-                .name("snapocr-old-cleanup".into())
+                .name("kiriocr-old-cleanup".into())
                 .spawn(move || {
                     for delay_ms in [200u64, 500, 1000, 2000] {
                         std::thread::sleep(Duration::from_millis(delay_ms));
@@ -1280,7 +1280,7 @@ mod tests {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "snapocr_updater_{label}_{}_{n}",
+            "kiriocr_updater_{label}_{}_{n}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1336,8 +1336,8 @@ mod tests {
             "prerelease": false,
             "body": "## What's New\n- Faster OCR",
             "assets": [
-                {"name": "snapocr.exe", "browser_download_url": "https://github.com/dekunocode/SnapOCR/releases/download/v0.2.0/snapocr.exe", "size": 9876543},
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/dekunocode/SnapOCR/releases/download/v0.2.0/SHA256SUMS.txt", "size": 90}
+                {"name": "kiriocr.exe", "browser_download_url": "https://github.com/dekunocode/KiriOCR/releases/download/v0.2.0/kiriocr.exe", "size": 9876543},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/dekunocode/KiriOCR/releases/download/v0.2.0/SHA256SUMS.txt", "size": 90}
             ]
         }"###;
         let outcome =
@@ -1374,16 +1374,16 @@ mod tests {
         let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let h2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
         let sums = format!(
-            "\u{FEFF}# Release checksums\r\n{h1}  other.exe\r\n{h2} *dist/snapocr.exe\r\n"
+            "\u{FEFF}# Release checksums\r\n{h1}  other.exe\r\n{h2} *dist/kiriocr.exe\r\n"
         );
         assert_eq!(
-            parse_sha256sums(&sums, "snapocr.exe").unwrap(),
+            parse_sha256sums(&sums, "kiriocr.exe").unwrap(),
             h2.to_ascii_lowercase()
         );
         assert!(parse_sha256sums(&sums, "missing.exe").is_err());
-        assert!(parse_sha256sums("deadbeef  snapocr.exe\n", "snapocr.exe").is_err());
-        let conflict = format!("{h1}  snapocr.exe\n{h2}  snapocr.exe\n");
-        assert!(parse_sha256sums(&conflict, "snapocr.exe").is_err());
+        assert!(parse_sha256sums("deadbeef  kiriocr.exe\n", "kiriocr.exe").is_err());
+        let conflict = format!("{h1}  kiriocr.exe\n{h2}  kiriocr.exe\n");
+        assert!(parse_sha256sums(&conflict, "kiriocr.exe").is_err());
     }
 
     #[test]
@@ -1394,15 +1394,15 @@ mod tests {
         let abc_hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert_eq!(sha256_file(&abc).unwrap(), abc_hash);
 
-        let part_ok = dir.join("snapocr.exe.part");
+        let part_ok = dir.join("kiriocr.exe.part");
         fs::write(&part_ok, b"abc").unwrap();
-        let sums_ok = format!("{abc_hash}  snapocr.exe\n");
-        assert!(verify_part_against_checksums(&part_ok, &sums_ok, "snapocr.exe").is_ok());
+        let sums_ok = format!("{abc_hash}  kiriocr.exe\n");
+        assert!(verify_part_against_checksums(&part_ok, &sums_ok, "kiriocr.exe").is_ok());
         assert!(part_ok.exists());
 
         let part_bad = dir.join("bad.exe.part");
         fs::write(&part_bad, b"tampered").unwrap();
-        assert!(verify_part_against_checksums(&part_bad, &sums_ok, "snapocr.exe").is_err());
+        assert!(verify_part_against_checksums(&part_bad, &sums_ok, "kiriocr.exe").is_err());
         assert!(!part_bad.exists());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1411,7 +1411,7 @@ mod tests {
     #[test]
     fn swap_executable_succeeds_rolls_back_on_failure_and_cleans_old() {
         let dir = unique_temp_dir("swap");
-        let exe = dir.join("snapocr.exe");
+        let exe = dir.join("kiriocr.exe");
         let part = part_binary_path(&exe);
         let old = old_binary_path(&exe);
 
@@ -1452,13 +1452,13 @@ mod tests {
 
     #[test]
     fn parse_https_url_validates_scheme_host_and_port() {
-        let p = parse_https_url("https://api.github.com/repos/dekunocode/SnapOCR/releases/latest")
+        let p = parse_https_url("https://api.github.com/repos/dekunocode/KiriOCR/releases/latest")
             .unwrap();
         assert_eq!(p.host, "api.github.com");
         assert_eq!(p.port, 443);
         assert_eq!(
             p.path_and_query,
-            "/repos/dekunocode/SnapOCR/releases/latest"
+            "/repos/dekunocode/KiriOCR/releases/latest"
         );
 
         assert!(parse_https_url("http://insecure.example.com/a").is_err());

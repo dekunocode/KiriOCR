@@ -1,8 +1,8 @@
-# SnapOCR v0.1.0 SPEC（画面切り抜き＋Windows 標準オフライン OCR）
+# KiriOCR v0.1.0 SPEC（画面切り抜き＋Windows 標準オフライン OCR）
 
 ## 1. 目的・対象ユーザー
-- Windows 10/11 向けの超軽量・完全オフライン・単一実行ファイル OCR ユーティリティ **SnapOCR**（MIT / `deku`）。
-- 既存の標準 Snipping Tool や PowerToys Text Extractor が抱える **「日本語の文字間に不要な半角スペースが入る」「表を Excel に貼れない」「履歴から再コピーできない」** ストレスを解消し、公開配布（GitHub / ブログ `/apps/snapocr/`）まで見据えた品質で構築する。
+- Windows 10/11 向けの超軽量・完全オフライン・単一実行ファイル OCR ユーティリティ **KiriOCR**（MIT / `deku`）。
+- 既存の標準 Snipping Tool や PowerToys Text Extractor が抱える **「日本語の文字間に不要な半角スペースが入る」「表を Excel に貼れない」「履歴から再コピーできない」** ストレスを解消し、公開配布（GitHub / ブログ `/apps/kiriocr/`）まで見据えた品質で構築する。
 
 ## 2. MVP スコープ（やること）
 1. **3 つの入力経路**:
@@ -21,8 +21,8 @@
    - `✕` でタスクトレイへ格納（設定でオン/オフ可）、トレイ左クリックで復帰、右クリックメニューから範囲 OCR・表示・終了（`TaskbarCreated` 自動再登録＋終了時 `NIM_DELETE` 漏れゼロ）。
 5. **UI・共通基盤**:
    - **日 / 英 UI 切替**＋**Dark / Light テーマ**。
-   - **アプリ内更新チェック＆SHA-256 自己更新**：BoardDesk 実績のゼロ追加クレート WinHTTP/BCrypt `src/updater.rs`（`dekunocode/SnapOCR`, `snapocr.exe`, `https://inakabito.net/apps/snapocr/`、ツールバー `↻` アイコン＋ツールチップ＋`.occlude()` モーダル＋起動時 `.old` 自動掃除）。
-   - カスタム幾何学アイコン（`.ico` / PNG）＋UTF-8 `resources/app.rc`（`ProductName=SnapOCR`, `CompanyName=deku`, `OriginalFilename=snapocr.exe`, `0.1.0.0`）。
+   - **アプリ内更新チェック＆SHA-256 自己更新**：BoardDesk 実績のゼロ追加クレート WinHTTP/BCrypt `src/updater.rs`（`dekunocode/KiriOCR`, `kiriocr.exe`, `https://inakabito.net/apps/kiriocr/`、ツールバー `↻` アイコン＋ツールチップ＋`.occlude()` モーダル＋起動時 `.old` 自動掃除）。
+   - カスタム幾何学アイコン（`.ico` / PNG）＋UTF-8 `resources/app.rc`（`ProductName=KiriOCR`, `CompanyName=deku`, `OriginalFilename=kiriocr.exe`, `0.1.0.0`）。
 
 ## 3. Non-Goals（今回やらないこと）
 - クラウド OCR / 外部 LLM 連携・翻訳 API・PDF 全ページ一括 OCR・QR/バーコード専用デコード。
@@ -34,10 +34,10 @@
 
 ## 5. 技術方針・制約
 - Rust edition 2024 / `gpui 0.3.0` / `windows 0.62` / `rfd` / `image` / `serde` + `serde_json` の最小依存構成（`reqwest` / `tokio` 等の重いクレート追加禁止）。
-- 配置先：`C:\Users\makab\OneDrive\ドキュメント\Program\SnapOCR`（参考資産：`Program/SlimRec/src/win32.rs`, `Program/BoardDesk/src/updater.rs`）。
+- 配置先：`C:\Users\makab\OneDrive\ドキュメント\Program\KiriOCR`（参考資産：`Program/SlimRec/src/win32.rs`, `Program/BoardDesk/src/updater.rs`）。
 
 ## 6. 完了条件（Acceptance Criteria）
 1. `cargo test`（日本語スペース除去・1行連結・座標ベース表 TSV 整形・履歴管理・設定・updater テスト全通過）と `cargo clippy --all-targets -- -D warnings` がグリーン。
-2. `cargo build --release` で単一 `snapocr.exe` が生成され、`verify-version-info.ps1` で `VERSION_INFO_OK`（`SnapOCR` / `deku` / `0.1.0.0`, UTF-8 clean）を確認。
+2. `cargo build --release` で単一 `kiriocr.exe` が生成され、`verify-version-info.ps1` で `VERSION_INFO_OK`（`KiriOCR` / `deku` / `0.1.0.0`, UTF-8 clean）を確認。
 3. `ponytail-review`（0 Must-Fix）および `windows-app-qa`（隔離 APPDATA 環境での実機起動、テスト画像からの実 OCR・3 モード切替・クリップボード自動コピー・履歴再コピー・日/英＆Dark/Light 切替・`#32770` 3.5 秒保持・トレイ格納/終了、スクショ目視＋`ui-qa` 0 欠陥、Event ID 1000=0、残留プロセス/トレイ 0）を完走。
 4. `git init -b main` でローカルコミットまで完了（`git push` 禁止）。

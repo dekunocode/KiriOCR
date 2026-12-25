@@ -487,8 +487,8 @@ mod tests {
             "会議は10時からです。"
         );
         assert_eq!(
-            clean_japanese_spaces("Hello World from SnapOCR 2026"),
-            "Hello World from SnapOCR 2026"
+            clean_japanese_spaces("Hello World from KiriOCR 2026"),
+            "Hello World from KiriOCR 2026"
         );
         assert_eq!(
             clean_japanese_spaces("Rust と GPUI で 超 軽量 アプリ を 作成 ！"),

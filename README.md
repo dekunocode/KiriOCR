@@ -1,4 +1,4 @@
-# SnapOCR
+# KiriOCR
 
 Windows 10/11 向けの超軽量・完全オフライン・単一実行ファイル OCR ユーティリティ（Rust + GPUI + `Windows.Media.Ocr`）。
 

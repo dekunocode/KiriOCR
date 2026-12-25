@@ -1,4 +1,4 @@
-//! Application settings persisted under `%APPDATA%\SnapOCR\settings.json`.
+//! Application settings persisted under `%APPDATA%\KiriOCR\settings.json`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -83,14 +83,14 @@ pub fn app_data_dir() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA")
         && !appdata.is_empty()
     {
-        return PathBuf::from(appdata).join("SnapOCR");
+        return PathBuf::from(appdata).join("KiriOCR");
     }
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
         && !home.is_empty()
     {
-        return PathBuf::from(home).join(".snapocr");
+        return PathBuf::from(home).join(".kiriocr");
     }
-    std::env::temp_dir().join("SnapOCR")
+    std::env::temp_dir().join("KiriOCR")
 }
 
 pub fn settings_path() -> PathBuf {
@@ -176,7 +176,7 @@ mod tests {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "snapocr_settings_{label}_{}_{id}",
+            "kiriocr_settings_{label}_{}_{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

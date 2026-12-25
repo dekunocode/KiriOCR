@@ -92,7 +92,7 @@ fn main() {
                 window_bounds: Some(window_bounds),
                 window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("SnapOCR".into()),
+                    title: Some("KiriOCR".into()),
                     ..Default::default()
                 }),
                 is_resizable: true,

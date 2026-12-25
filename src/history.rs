@@ -189,7 +189,7 @@ mod tests {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "snapocr_history_{label}_{}_{id}",
+            "kiriocr_history_{label}_{}_{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

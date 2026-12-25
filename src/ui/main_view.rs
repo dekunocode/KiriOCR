@@ -1,4 +1,4 @@
-//! Main SnapOCR GPUI view:
+//! Main KiriOCR GPUI view:
 //! - Compact result editor with 3-mode instant switch (Standard / 1-Line / Table TSV) & auto-copy
 //! - Searchable history sidebar (up to 50 recent OCR captures with 1-click re-copy)
 //! - Three input paths: Screen region snip (`Ctrl+Shift+O`), Clipboard image (`Ctrl+V`), Image file (`Ctrl+O` / D&D)
@@ -238,7 +238,7 @@ impl MainView {
         // Enumerate installed Windows OCR languages off the UI thread.
         let (lang_tx, lang_rx) = async_channel::bounded::<Vec<OcrLanguageInfo>>(1);
         let _ = std::thread::Builder::new()
-            .name("snapocr-langs".into())
+            .name("kiriocr-langs".into())
             .spawn(move || {
                 let _ = lang_tx.send_blocking(ocr::list_available_languages());
             });
@@ -448,7 +448,7 @@ impl MainView {
 
             let (tx, rx) = async_channel::bounded::<OcrTaskOutput>(1);
             let _ = std::thread::Builder::new()
-                .name("snapocr-snip-ocr".into())
+                .name("kiriocr-snip-ocr".into())
                 .spawn(move || {
                     let source_label = format!("{region_prefix} ({}×{})", rect.width, rect.height);
                     let result = capture::capture_screen_region(
@@ -499,7 +499,7 @@ impl MainView {
 
         let (tx, rx) = async_channel::bounded::<OcrTaskOutput>(1);
         let _ = std::thread::Builder::new()
-            .name("snapocr-clip-ocr".into())
+            .name("kiriocr-clip-ocr".into())
             .spawn(move || {
                 let res = capture::read_clipboard_image().and_then(|payload| match payload {
                     ClipboardImagePayload::Bitmap(img) => {
@@ -597,7 +597,7 @@ impl MainView {
 
         let (tx, rx) = async_channel::bounded::<OcrTaskOutput>(1);
         let _ = std::thread::Builder::new()
-            .name("snapocr-file-ocr".into())
+            .name("kiriocr-file-ocr".into())
             .spawn(move || {
                 let result = ocr::recognize_image_file(&path, &lang);
                 let _ = tx.send_blocking(OcrTaskOutput {
@@ -810,7 +810,7 @@ impl MainView {
         }
         let (tx, rx) = async_channel::bounded::<Result<CheckOutcome, String>>(1);
         let _ = std::thread::Builder::new()
-            .name("snapocr-update-check".into())
+            .name("kiriocr-update-check".into())
             .spawn(move || {
                 let _ = tx.send_blocking(updater::check_latest_release());
             });
@@ -860,7 +860,7 @@ impl MainView {
 
         let (tx, rx) = async_channel::unbounded::<UpdateProgress>();
         let _ = std::thread::Builder::new()
-            .name("snapocr-self-update".into())
+            .name("kiriocr-self-update".into())
             .spawn(move || {
                 let res = updater::download_and_verify_update(&info, |prog| {
                     let _ = tx.send_blocking(prog);
@@ -995,14 +995,14 @@ impl MainView {
                                     .text_size(px(11.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(t.accent)
-                                    .child("S"),
+                                    .child("K"),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_primary)
-                                    .child("SnapOCR"),
+                                    .child("KiriOCR"),
                             ),
                     )
                     .child(
@@ -2384,7 +2384,7 @@ impl MainView {
                                     .text_size(px(14.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_primary)
-                                    .child(format!("{} · SnapOCR v{CURRENT_VERSION}", s.update_title)),
+                                    .child(format!("{} · KiriOCR v{CURRENT_VERSION}", s.update_title)),
                             )
                             .when(!busy, |el| {
                                 el.child(
@@ -2427,7 +2427,7 @@ impl Render for MainView {
         let s = self.strings();
 
         div()
-            .id("snapocr-root")
+            .id("kiriocr-root")
             .key_context("SnapMain")
             .track_focus(&self.focus_handle(cx))
             .relative()
