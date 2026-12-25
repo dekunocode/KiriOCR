@@ -1,0 +1,248 @@
+//! Application settings persisted under `%APPDATA%\SnapOCR\settings.json`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::formatter::FormatMode;
+use crate::ui::theme::ThemeMode;
+
+pub const DEFAULT_WINDOW_WIDTH: f32 = 840.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 560.0;
+pub const MIN_WINDOW_WIDTH: f32 = 640.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 440.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiLanguage {
+    #[default]
+    #[serde(rename = "ja")]
+    Ja,
+    #[serde(rename = "en")]
+    En,
+}
+
+impl UiLanguage {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Ja => Self::En,
+            Self::En => Self::Ja,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Ja => "JA",
+            Self::En => "EN",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StoredWindowBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub ui_language: UiLanguage,
+    pub theme: ThemeMode,
+    pub format_mode: FormatMode,
+    /// OCR language tag (`"auto"`, `"ja"`, `"en-US"`, etc.).
+    pub ocr_language: String,
+    pub auto_copy: bool,
+    pub close_to_tray: bool,
+    pub auto_check_updates: bool,
+    pub last_update_check_epoch: u64,
+    pub window_bounds: Option<StoredWindowBounds>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            ui_language: UiLanguage::Ja,
+            theme: ThemeMode::Dark,
+            format_mode: FormatMode::Standard,
+            ocr_language: "auto".into(),
+            auto_copy: true,
+            close_to_tray: true,
+            auto_check_updates: true,
+            last_update_check_epoch: 0,
+            window_bounds: None,
+        }
+    }
+}
+
+pub fn app_data_dir() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA")
+        && !appdata.is_empty()
+    {
+        return PathBuf::from(appdata).join("SnapOCR");
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".snapocr");
+    }
+    std::env::temp_dir().join("SnapOCR")
+}
+
+pub fn settings_path() -> PathBuf {
+    app_data_dir().join("settings.json")
+}
+
+pub fn load_settings() -> Settings {
+    load_settings_from(&settings_path())
+}
+
+pub fn load_settings_from(path: &Path) -> Settings {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Settings::default();
+    };
+    serde_json::from_str::<Settings>(&raw).unwrap_or_default()
+}
+
+pub fn save_settings(settings: &Settings) -> Result<(), String> {
+    save_settings_to(&settings_path(), settings)
+}
+
+pub fn save_settings_to(path: &Path, settings: &Settings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create settings directory: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|e| format!("Failed to write temp settings: {e}"))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to replace settings file: {err}"));
+    }
+    Ok(())
+}
+
+/// Validates saved window bounds against currently connected displays so the window
+/// never opens off-screen after monitor reconfiguration.
+pub fn resolve_window_bounds(
+    saved: Option<StoredWindowBounds>,
+    displays: &[(f32, f32, f32, f32)],
+) -> Option<StoredWindowBounds> {
+    let sb = saved?;
+    if !sb.x.is_finite()
+        || !sb.y.is_finite()
+        || !sb.width.is_finite()
+        || !sb.height.is_finite()
+    {
+        return None;
+    }
+    let w = sb.width.max(MIN_WINDOW_WIDTH);
+    let h = sb.height.max(MIN_WINDOW_HEIGHT);
+    if displays.is_empty() {
+        return Some(StoredWindowBounds {
+            width: w,
+            height: h,
+            ..sb
+        });
+    }
+
+    let visible = displays.iter().any(|&(dx, dy, dw, dh)| {
+        let ox0 = sb.x.max(dx);
+        let oy0 = sb.y.max(dy);
+        let ox1 = (sb.x + w).min(dx + dw);
+        let oy1 = (sb.y + h).min(dy + dh);
+        (ox1 - ox0) >= 120.0 && (oy1 - oy0) >= 80.0
+    });
+
+    visible.then_some(StoredWindowBounds {
+        width: w,
+        height: h,
+        ..sb
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_dir(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "snapocr_settings_{label}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn roundtrips_settings_and_falls_back_on_corrupt_json() {
+        let dir = unique_dir("roundtrip");
+        let path = dir.join("settings.json");
+
+        // Missing file -> defaults
+        let def = load_settings_from(&path);
+        assert_eq!(def, Settings::default());
+
+        // Save custom settings -> load matches
+        let custom = Settings {
+            ui_language: UiLanguage::En,
+            theme: ThemeMode::Light,
+            format_mode: FormatMode::TableTsv,
+            ocr_language: "en-US".into(),
+            auto_copy: false,
+            close_to_tray: false,
+            auto_check_updates: false,
+            last_update_check_epoch: 1_700_000_123,
+            window_bounds: Some(StoredWindowBounds {
+                x: 120.0,
+                y: 80.0,
+                width: 900.0,
+                height: 600.0,
+                maximized: false,
+            }),
+        };
+        save_settings_to(&path, &custom).unwrap();
+        assert_eq!(load_settings_from(&path), custom);
+
+        // Corrupt JSON -> safe default fallback
+        fs::write(&path, "{ invalid json").unwrap();
+        assert_eq!(load_settings_from(&path), Settings::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_window_bounds_rejects_offscreen_and_enforces_min_size() {
+        let displays = [(0.0, 0.0, 1920.0, 1080.0)];
+
+        let small = StoredWindowBounds {
+            x: 100.0,
+            y: 100.0,
+            width: 200.0,
+            height: 150.0,
+            maximized: false,
+        };
+        let resolved = resolve_window_bounds(Some(small), &displays).unwrap();
+        assert_eq!(resolved.width, MIN_WINDOW_WIDTH);
+        assert_eq!(resolved.height, MIN_WINDOW_HEIGHT);
+
+        let offscreen = StoredWindowBounds {
+            x: 3000.0,
+            y: 100.0,
+            width: 840.0,
+            height: 560.0,
+            maximized: false,
+        };
+        assert!(resolve_window_bounds(Some(offscreen), &displays).is_none());
+    }
+}
