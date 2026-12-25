@@ -321,7 +321,7 @@ pub fn parse_sha256sums(content: &str, target_asset: &str) -> Result<String, Str
     })
 }
 
-fn constant_time_eq_ascii(a: &str, b: &str) -> bool {
+pub(crate) fn constant_time_eq_ascii(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -1240,7 +1240,7 @@ fn http_get_bytes(
 }
 
 #[cfg(target_os = "windows")]
-fn http_download_to_writer(
+pub(crate) fn http_download_to_writer(
     url: &str,
     timeout_ms: u32,
     max_bytes: u64,
@@ -1261,7 +1261,7 @@ fn http_get_bytes(
 }
 
 #[cfg(not(target_os = "windows"))]
-fn http_download_to_writer(
+pub(crate) fn http_download_to_writer(
     _url: &str,
     _timeout_ms: u32,
     _max_bytes: u64,

@@ -48,12 +48,27 @@ pub struct StoredWindowBounds {
     pub maximized: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OcrEngineMode {
+    /// Prefer local ONNX PP-OCR when installed; otherwise fall back to enhanced Windows OCR.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Force local ONNX PP-OCR (returns helpful error if models are not downloaded).
+    #[serde(rename = "onnx_ppocr")]
+    OnnxPpOcr,
+    /// Always use Windows built-in OCR with enhanced preprocessing.
+    #[serde(rename = "windows_ocr")]
+    WindowsOcr,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub ui_language: UiLanguage,
     pub theme: ThemeMode,
     pub format_mode: FormatMode,
+    pub ocr_engine: OcrEngineMode,
     /// OCR language tag (`"auto"`, `"ja"`, `"en-US"`, etc.).
     pub ocr_language: String,
     pub auto_copy: bool,
@@ -69,6 +84,7 @@ impl Default for Settings {
             ui_language: UiLanguage::Ja,
             theme: ThemeMode::Dark,
             format_mode: FormatMode::Standard,
+            ocr_engine: OcrEngineMode::Auto,
             ocr_language: "auto".into(),
             auto_copy: true,
             close_to_tray: true,
@@ -198,6 +214,7 @@ mod tests {
             ui_language: UiLanguage::En,
             theme: ThemeMode::Light,
             format_mode: FormatMode::TableTsv,
+            ocr_engine: OcrEngineMode::OnnxPpOcr,
             ocr_language: "en-US".into(),
             auto_copy: false,
             close_to_tray: false,

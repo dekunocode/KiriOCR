@@ -4,6 +4,8 @@ mod capture;
 mod formatter;
 mod history;
 mod ocr;
+mod onnx_ocr;
+mod preprocess;
 mod settings;
 mod ui;
 mod updater;

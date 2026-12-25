@@ -1,13 +1,15 @@
 # KiriOCR
 
-Windows 10/11 向けの超軽量・完全オフライン・単一実行ファイル OCR ユーティリティ（Rust + GPUI + `Windows.Media.Ocr`）。
+Windows 10/11 向けの超軽量・完全オフライン・単一実行ファイル OCR ユーティリティ（Rust + GPUI + ONNX PP-OCRv6 / `Windows.Media.Ocr`）。
 
 ## 主な特徴
 - **3 つの入力経路**:
   - **画面範囲切り抜き (`Ctrl+Shift+O`)**: `UpdateLayeredWindow` 暗転オーバーレイでドラッグ範囲選択 → 即 OCR
   - **クリップボード画像 (`Ctrl+V`)**: コピー済みスクリーンショットや画像ファイルをそのまま OCR
   - **画像ファイル (`Ctrl+O` / ドラッグ＆ドロップ)**: PNG / JPEG / BMP / WebP / TIFF / GIF 対応
-- **完全オフライン**: Windows 標準 `Windows.Media.Ocr` を使用（追加モデル不要）
+- **デュアル完全オフライン OCR エンジン（単一 exe 維持）**:
+  - **高精度ローカル ONNX (PP-OCRv6 Small)**: Pure-Rust 推論（外部 DLL 不要）、50 言語（日本語・英語含む）対応。`%LOCALAPPDATA%\KiriOCR\models\` へワンクリック自動取得・SHA-256 検証後は完全オフライン動作
+  - **前処理強化 Windows 標準 OCR フォールバック**: モデル未導入時も小文字アップスケール・ダークモード反転・余白パディング前処理で高精度に即利用可能
 - **日本語スペース自動除去＆3 モード即時切替**:
   - **標準**: CJK 文字間・句読点間の不要な半角スペースを自動除去しつつ英単語間スペースを維持
   - **1行連結**: 複数行を自然な日本語/英語境界で 1 行へ結合

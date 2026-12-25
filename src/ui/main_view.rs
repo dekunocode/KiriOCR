@@ -15,8 +15,9 @@ use gpui::{
 use crate::capture::{self, ClipboardImagePayload};
 use crate::formatter::{FormatMode, OcrDocument, clean_japanese_spaces, format_document};
 use crate::history::{self, HistoryEntry, HistoryStore, format_relative_time};
-use crate::ocr::{self, OcrLanguageInfo};
-use crate::settings::{self, Settings, StoredWindowBounds};
+use crate::ocr::{self, OcrLanguageInfo, OcrRunResult, UsedOcrEngine};
+use crate::onnx_ocr::{self, ModelDownloadProgress, ModelInstallStatus};
+use crate::settings::{self, OcrEngineMode, Settings, StoredWindowBounds};
 use crate::ui::i18n::{self, Strings, mode_label};
 use crate::ui::text_area::{TextArea, TextAreaEvent};
 use crate::ui::text_input::{TextInput, TextInputEvent};
@@ -107,9 +108,27 @@ impl Render for HoverTooltip {
     }
 }
 
+#[derive(Debug, Clone)]
+enum ModelDownloadUiState {
+    Idle,
+    Downloading {
+        file_index: usize,
+        file_count: usize,
+        file_name: String,
+        downloaded: u64,
+        total: u64,
+    },
+    Verifying {
+        file_index: usize,
+        file_count: usize,
+        file_name: String,
+    },
+    Error(String),
+}
+
 struct OcrTaskOutput {
     source_label: String,
-    result: Result<OcrDocument, String>,
+    result: Result<OcrRunResult, String>,
 }
 
 pub struct MainView {
@@ -118,6 +137,8 @@ pub struct MainView {
     settings: Settings,
     history: HistoryStore,
     available_langs: Vec<OcrLanguageInfo>,
+    model_status: ModelInstallStatus,
+    model_download_state: ModelDownloadUiState,
     active_doc: Option<OcrDocument>,
     active_history_id: Option<u64>,
     result_editor: Entity<TextArea>,
@@ -181,7 +202,7 @@ impl MainView {
                 cx.notify();
             }
             TextAreaEvent::Escape => {
-                if this.overlay != ActiveOverlay::None && !this.is_update_busy() {
+                if this.overlay != ActiveOverlay::None && !this.is_overlay_locked() {
                     this.overlay = ActiveOverlay::None;
                     cx.notify();
                 }
@@ -258,12 +279,16 @@ impl MainView {
             updater::current_epoch_secs(),
         );
 
+        let initial_model_status = onnx_ocr::check_model_status();
+
         let mut view = Self {
             focus_handle,
             main_hwnd,
             settings: initial_settings,
             history: history_store,
             available_langs: Vec::new(),
+            model_status: initial_model_status,
+            model_download_state: ModelDownloadUiState::Idle,
             active_doc: None,
             active_history_id: None,
             result_editor,
@@ -309,6 +334,17 @@ impl MainView {
             self.update_state,
             UpdateModalState::Downloading { .. } | UpdateModalState::Verifying { .. }
         )
+    }
+
+    fn is_model_download_busy(&self) -> bool {
+        matches!(
+            self.model_download_state,
+            ModelDownloadUiState::Downloading { .. } | ModelDownloadUiState::Verifying { .. }
+        )
+    }
+
+    fn is_overlay_locked(&self) -> bool {
+        self.is_update_busy() || self.is_model_download_busy()
     }
 
     fn is_modal_blocking(&self) -> bool {
@@ -365,7 +401,7 @@ impl MainView {
         bounds: StoredWindowBounds,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_update_busy() || self.is_dialog_open || self.is_snipping {
+        if self.is_overlay_locked() || self.is_dialog_open || self.is_snipping {
             return false;
         }
         self.settings.window_bounds = Some(bounds);
@@ -390,7 +426,7 @@ impl MainView {
     }
 
     fn quit_app(&mut self, cx: &mut Context<Self>) {
-        if self.is_update_busy() {
+        if self.is_overlay_locked() {
             return;
         }
         self.force_quit = true;
@@ -402,7 +438,7 @@ impl MainView {
     // Input Path 1: Screen Region Snip Overlay (`Ctrl+Shift+O`)
     // ========================================================================
     fn start_snip_ocr(&mut self, cx: &mut Context<Self>) {
-        if self.is_dialog_open || self.is_snipping || self.is_ocr_running {
+        if self.is_dialog_open || self.is_snipping || self.is_ocr_running || self.is_overlay_locked() {
             return;
         }
         self.overlay = ActiveOverlay::None;
@@ -411,6 +447,7 @@ impl MainView {
 
         let hwnd = self.main_hwnd;
         let hint = self.strings().snip_hint.to_string();
+        let engine_mode = self.settings.ocr_engine;
         let lang = self.settings.ocr_language.clone();
         let region_prefix = self.strings().source_region_prefix.to_string();
 
@@ -457,7 +494,9 @@ impl MainView {
                         rect.width,
                         rect.height,
                     )
-                    .and_then(|img| ocr::recognize_bgra(&img.bgra, img.width, img.height, &lang));
+                    .and_then(|img| {
+                        ocr::recognize_bgra(&img.bgra, img.width, img.height, engine_mode, &lang)
+                    });
                     let _ = tx.send_blocking(OcrTaskOutput {
                         source_label,
                         result,
@@ -485,7 +524,7 @@ impl MainView {
     // Input Path 2: Clipboard Image OCR (`Ctrl+V`)
     // ========================================================================
     fn start_clipboard_ocr(&mut self, cx: &mut Context<Self>) {
-        if self.is_dialog_open || self.is_snipping || self.is_ocr_running {
+        if self.is_dialog_open || self.is_snipping || self.is_ocr_running || self.is_overlay_locked() {
             return;
         }
         self.overlay = ActiveOverlay::None;
@@ -494,6 +533,7 @@ impl MainView {
         self.status_tone = StatusTone::Neutral;
         cx.notify();
 
+        let engine_mode = self.settings.ocr_engine;
         let lang = self.settings.ocr_language.clone();
         let source_clip = self.strings().source_clipboard.to_string();
 
@@ -503,21 +543,24 @@ impl MainView {
             .spawn(move || {
                 let res = capture::read_clipboard_image().and_then(|payload| match payload {
                     ClipboardImagePayload::Bitmap(img) => {
-                        ocr::recognize_bgra(&img.bgra, img.width, img.height, &lang)
-                            .map(|doc| (format!("{source_clip} ({}×{})", img.width, img.height), doc))
+                        ocr::recognize_bgra(&img.bgra, img.width, img.height, engine_mode, &lang)
+                            .map(|run| {
+                                (format!("{source_clip} ({}×{})", img.width, img.height), run)
+                            })
                     }
                     ClipboardImagePayload::FilePath(path) => {
                         let name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| source_clip.clone());
-                        ocr::recognize_image_file(&path, &lang).map(|doc| (name, doc))
+                        ocr::recognize_image_file(&path, engine_mode, &lang)
+                            .map(|run| (name, run))
                     }
                 });
                 let output = match res {
-                    Ok((source_label, doc)) => OcrTaskOutput {
+                    Ok((source_label, run)) => OcrTaskOutput {
                         source_label,
-                        result: Ok(doc),
+                        result: Ok(run),
                     },
                     Err(err) => OcrTaskOutput {
                         source_label: source_clip,
@@ -580,7 +623,7 @@ impl MainView {
     }
 
     fn start_file_ocr(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.is_ocr_running {
+        if self.is_ocr_running || self.is_overlay_locked() {
             return;
         }
         self.overlay = ActiveOverlay::None;
@@ -589,6 +632,7 @@ impl MainView {
         self.status_tone = StatusTone::Neutral;
         cx.notify();
 
+        let engine_mode = self.settings.ocr_engine;
         let lang = self.settings.ocr_language.clone();
         let source_label = path
             .file_name()
@@ -599,7 +643,7 @@ impl MainView {
         let _ = std::thread::Builder::new()
             .name("kiriocr-file-ocr".into())
             .spawn(move || {
-                let result = ocr::recognize_image_file(&path, &lang);
+                let result = ocr::recognize_image_file(&path, engine_mode, &lang);
                 let _ = tx.send_blocking(OcrTaskOutput {
                     source_label,
                     result,
@@ -625,18 +669,29 @@ impl MainView {
     fn apply_ocr_output(&mut self, output: OcrTaskOutput, cx: &mut Context<Self>) {
         let s = self.strings();
         match output.result {
-            Ok(doc) => {
+            Ok(run) => {
+                let doc = run.document;
                 if doc.is_empty() {
                     self.set_toast(s.status_no_text, StatusTone::Warning, cx);
                     return;
                 }
                 let mode = self.settings.format_mode;
                 let formatted = format_document(&doc, mode);
-                let lang_used = doc.language.clone();
+                let engine_tag = match run.engine_used {
+                    UsedOcrEngine::OnnxPpOcr => "PP-OCRv6".to_string(),
+                    UsedOcrEngine::WindowsOcr => {
+                        if run.fallback_notice.is_some() {
+                            format!("WinOCR {} · fallback", doc.language)
+                        } else {
+                            format!("WinOCR {}", doc.language)
+                        }
+                    }
+                };
+                let elapsed_s = run.elapsed_ms as f64 / 1000.0;
 
                 let entry = self.history.push_entry(
                     output.source_label,
-                    &lang_used,
+                    &engine_tag,
                     mode,
                     doc.clone(),
                     &formatted,
@@ -649,10 +704,13 @@ impl MainView {
                     .update(cx, |ed, cx| ed.set_text_silent(formatted.clone(), cx));
 
                 if self.settings.auto_copy {
-                    let msg = format!("{} ({lang_used})", s.status_ocr_done_copied);
+                    let msg = format!(
+                        "{} ({engine_tag} · {elapsed_s:.2}s)",
+                        s.status_ocr_done_copied
+                    );
                     self.copy_to_clipboard(&formatted, Some(msg), cx);
                 } else {
-                    let msg = format!("{} ({lang_used})", s.status_ocr_done);
+                    let msg = format!("{} ({engine_tag} · {elapsed_s:.2}s)", s.status_ocr_done);
                     self.set_toast(msg, StatusTone::Success, cx);
                 }
             }
@@ -779,9 +837,111 @@ impl MainView {
 
     fn select_ocr_language(&mut self, tag: String, cx: &mut Context<Self>) {
         self.settings.ocr_language = tag;
-        self.overlay = ActiveOverlay::None;
         self.persist_settings();
         cx.notify();
+    }
+
+    fn select_ocr_engine(&mut self, mode: OcrEngineMode, cx: &mut Context<Self>) {
+        self.settings.ocr_engine = mode;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn start_model_download(&mut self, cx: &mut Context<Self>) {
+        if self.is_model_download_busy() || self.is_ocr_running {
+            return;
+        }
+        let total = onnx_ocr::total_model_pack_bytes();
+        self.model_download_state = ModelDownloadUiState::Downloading {
+            file_index: 1,
+            file_count: onnx_ocr::MODEL_FILES.len(),
+            file_name: onnx_ocr::MODEL_FILES[0].display_name.to_string(),
+            downloaded: 0,
+            total,
+        };
+        cx.notify();
+
+        let (tx, rx) = async_channel::unbounded::<ModelDownloadProgress>();
+        let _ = std::thread::Builder::new()
+            .name("kiriocr-model-dl".into())
+            .spawn(move || {
+                let res = onnx_ocr::download_models(|prog| {
+                    let _ = tx.send_blocking(prog);
+                });
+                if let Err(err) = res {
+                    let _ = tx.send_blocking(ModelDownloadProgress::Failed(err));
+                }
+            });
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(prog) = rx.recv().await {
+                let keep = this
+                    .update(cx, |view, cx| {
+                        match prog {
+                            ModelDownloadProgress::Downloading {
+                                file_index,
+                                file_count,
+                                file_name,
+                                overall_downloaded,
+                                overall_total,
+                            } => {
+                                view.model_download_state = ModelDownloadUiState::Downloading {
+                                    file_index,
+                                    file_count,
+                                    file_name,
+                                    downloaded: overall_downloaded,
+                                    total: overall_total,
+                                };
+                            }
+                            ModelDownloadProgress::Verifying {
+                                file_index,
+                                file_count,
+                                file_name,
+                            } => {
+                                view.model_download_state = ModelDownloadUiState::Verifying {
+                                    file_index,
+                                    file_count,
+                                    file_name,
+                                };
+                            }
+                            ModelDownloadProgress::Completed { total_bytes } => {
+                                view.model_download_state = ModelDownloadUiState::Idle;
+                                view.model_status = ModelInstallStatus::Installed { total_bytes };
+                                let msg = view.strings().model_downloaded_toast;
+                                view.set_toast(msg, StatusTone::Success, cx);
+                            }
+                            ModelDownloadProgress::Failed(err) => {
+                                view.model_status = onnx_ocr::check_model_status();
+                                view.model_download_state = ModelDownloadUiState::Error(err);
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn delete_cached_models(&mut self, cx: &mut Context<Self>) {
+        if self.is_model_download_busy() || self.is_ocr_running {
+            return;
+        }
+        match onnx_ocr::delete_models() {
+            Ok(()) => {
+                self.model_status = onnx_ocr::check_model_status();
+                self.model_download_state = ModelDownloadUiState::Idle;
+                let msg = self.strings().model_deleted_toast;
+                self.set_toast(msg, StatusTone::Warning, cx);
+            }
+            Err(err) => {
+                self.model_download_state = ModelDownloadUiState::Error(err);
+                cx.notify();
+            }
+        }
     }
 
     // ========================================================================
@@ -936,13 +1096,43 @@ impl MainView {
     // ========================================================================
     // Rendering Helpers
     // ========================================================================
-    fn current_ocr_lang_badge(&self, s: &Strings) -> String {
-        if self.settings.ocr_language.eq_ignore_ascii_case("auto")
-            || self.settings.ocr_language.is_empty()
-        {
-            format!("OCR: {}", s.ocr_lang_auto)
-        } else {
-            format!("OCR: {}", self.settings.ocr_language)
+    fn is_ppocr_effectively_active(&self) -> bool {
+        match self.settings.ocr_engine {
+            OcrEngineMode::OnnxPpOcr => true,
+            OcrEngineMode::Auto => self.model_status.is_installed(),
+            OcrEngineMode::WindowsOcr => false,
+        }
+    }
+
+    fn current_ocr_engine_badge(&self, s: &Strings) -> String {
+        match self.settings.ocr_engine {
+            OcrEngineMode::OnnxPpOcr => {
+                if self.model_status.is_installed() {
+                    "PP-OCR".to_string()
+                } else {
+                    "PP-OCR (!)".to_string()
+                }
+            }
+            OcrEngineMode::Auto => {
+                if self.model_status.is_installed() {
+                    "PP-OCR".to_string()
+                } else if self.settings.ocr_language.eq_ignore_ascii_case("auto")
+                    || self.settings.ocr_language.is_empty()
+                {
+                    format!("WinOCR: {}", s.ocr_lang_auto)
+                } else {
+                    format!("WinOCR: {}", self.settings.ocr_language)
+                }
+            }
+            OcrEngineMode::WindowsOcr => {
+                if self.settings.ocr_language.eq_ignore_ascii_case("auto")
+                    || self.settings.ocr_language.is_empty()
+                {
+                    format!("WinOCR: {}", s.ocr_lang_auto)
+                } else {
+                    format!("WinOCR: {}", self.settings.ocr_language)
+                }
+            }
         }
     }
 
@@ -954,7 +1144,9 @@ impl MainView {
             None => format!("{} (v{CURRENT_VERSION})", s.tooltip_update).into(),
         };
         let settings_tooltip: SharedString = s.tooltip_settings.into();
-        let ocr_lang_label = self.current_ocr_lang_badge(s);
+        let engine_tooltip: SharedString = s.tooltip_ocr_engine.into();
+        let ocr_engine_label = self.current_ocr_engine_badge(s);
+        let ppocr_active = self.is_ppocr_effectively_active() && self.model_status.is_installed();
         let theme_label = if t.is_dark { "Dark" } else { "Light" };
         let ui_lang_code = self.settings.ui_language.code();
 
@@ -1072,20 +1264,36 @@ impl MainView {
                             .h(px(28.0))
                             .px(px(8.0))
                             .rounded(px(6.0))
-                            .bg(t.card_bg)
+                            .bg(if ppocr_active { t.accent_soft } else { t.card_bg })
                             .border_1()
-                            .border_color(if self.overlay == ActiveOverlay::OcrLangMenu {
+                            .border_color(if self.overlay == ActiveOverlay::OcrLangMenu || ppocr_active {
                                 t.accent
                             } else {
                                 t.border
                             })
-                            .hover(|st| st.bg(t.card_hover).border_color(t.border_subtle))
+                            .hover(|st| st.bg(t.card_hover).border_color(t.accent))
                             .cursor(CursorStyle::PointingHand)
                             .flex()
                             .items_center()
                             .text_size(px(11.5))
-                            .text_color(t.text_secondary)
+                            .font_weight(if ppocr_active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if ppocr_active {
+                                t.accent
+                            } else {
+                                t.text_secondary
+                            })
+                            .when(show_tooltips, |el| {
+                                el.tooltip(move |_, cx| {
+                                    let text = engine_tooltip.clone();
+                                    cx.new(|_| HoverTooltip { text, theme: t }).into()
+                                })
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.model_status = onnx_ocr::check_model_status();
                                 this.overlay = if this.overlay == ActiveOverlay::OcrLangMenu {
                                     ActiveOverlay::None
                                 } else {
@@ -1093,7 +1301,7 @@ impl MainView {
                                 };
                                 cx.notify();
                             }))
-                            .child(ocr_lang_label),
+                            .child(ocr_engine_label),
                     )
                     .child(
                         div()
@@ -1233,6 +1441,7 @@ impl MainView {
         };
 
         let show_missing_ja = !self.jp_banner_dismissed
+            && !self.model_status.is_installed()
             && !self.available_langs.is_empty()
             && !ocr::has_japanese_language(&self.available_langs);
 
@@ -1691,9 +1900,241 @@ impl MainView {
         s: &Strings,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let current = self.settings.ocr_language.clone();
-        let is_auto = current.eq_ignore_ascii_case("auto") || current.is_empty();
+        let busy = self.is_model_download_busy();
+        let current_engine = self.settings.ocr_engine;
+        let current_lang = self.settings.ocr_language.clone();
+        let is_auto_lang = current_lang.eq_ignore_ascii_case("auto") || current_lang.is_empty();
         let langs = self.available_langs.clone();
+        let cache_dir_str = onnx_ocr::model_pack_dir().display().to_string();
+
+        let engine_choices = [
+            (
+                "ocr-eng-auto",
+                OcrEngineMode::Auto,
+                s.ocr_engine_auto,
+                s.ocr_engine_auto_desc,
+            ),
+            (
+                "ocr-eng-onnx",
+                OcrEngineMode::OnnxPpOcr,
+                s.ocr_engine_onnx,
+                s.ocr_engine_onnx_desc,
+            ),
+            (
+                "ocr-eng-win",
+                OcrEngineMode::WindowsOcr,
+                s.ocr_engine_windows,
+                s.ocr_engine_windows_desc,
+            ),
+        ];
+
+        let model_section: gpui::AnyElement = match &self.model_download_state {
+            ModelDownloadUiState::Downloading {
+                file_index,
+                file_count,
+                file_name,
+                downloaded,
+                total,
+            } => {
+                let pct = if *total > 0 {
+                    ((*downloaded as f32 / *total as f32).clamp(0.0, 1.0) * 100.0) as u32
+                } else {
+                    0
+                };
+                let bar_w = (pct as f32 / 100.0).clamp(0.03, 1.0);
+                div()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(t.accent)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .child(format!(
+                                "{} [{file_index}/{file_count}] {file_name} ({pct}% · {:.1}/{:.1} MB)",
+                                s.model_downloading,
+                                *downloaded as f64 / 1_048_576.0,
+                                *total as f64 / 1_048_576.0
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(7.0))
+                            .rounded(px(999.0))
+                            .bg(t.bar_bg)
+                            .overflow_hidden()
+                            .child(div().h_full().w(gpui::relative(bar_w)).bg(t.accent)),
+                    )
+                    .into_any_element()
+            }
+            ModelDownloadUiState::Verifying {
+                file_index,
+                file_count,
+                file_name,
+            } => div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(t.card_bg)
+                .border_1()
+                .border_color(t.accent)
+                .text_size(px(11.5))
+                .text_color(t.accent)
+                .child(format!(
+                    "{} [{file_index}/{file_count}] {file_name}...",
+                    s.model_verifying
+                ))
+                .into_any_element(),
+            ModelDownloadUiState::Error(err) => div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(t.danger_bg)
+                .border_1()
+                .border_color(t.danger)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(t.danger)
+                        .child(err.clone()),
+                )
+                .child(
+                    div()
+                        .id("btn-model-retry")
+                        .self_start()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(t.accent)
+                        .hover(|st| st.bg(t.accent_hover))
+                        .cursor(CursorStyle::PointingHand)
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.accent_text)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_model_download(cx);
+                        }))
+                        .child(s.model_btn_retry),
+                )
+                .into_any_element(),
+            ModelDownloadUiState::Idle => match &self.model_status {
+                ModelInstallStatus::Installed { total_bytes } => div()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(t.success)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t.success)
+                                    .child(format!(
+                                        "✓ {} ({:.1} MB)",
+                                        s.model_status_installed,
+                                        *total_bytes as f64 / 1_048_576.0
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-model-delete")
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.danger_bg)
+                                    .border_1()
+                                    .border_color(t.danger)
+                                    .hover(|st| st.bg(t.danger).text_color(gpui::rgb(0xffffff)))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(10.5))
+                                    .text_color(t.danger)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.delete_cached_models(cx);
+                                    }))
+                                    .child(s.model_btn_delete),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .child(format!("{}: {}", s.model_cache_label, truncate_chars(&cache_dir_str, 58))),
+                    )
+                    .into_any_element(),
+                ModelInstallStatus::NotInstalled | ModelInstallStatus::Incomplete { .. } => {
+                    let status_line = match &self.model_status {
+                        ModelInstallStatus::Incomplete { present, total } => {
+                            format!("{} ({present}/{total})", s.model_status_incomplete)
+                        }
+                        _ => s.model_status_not_installed.to_string(),
+                    };
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(7.0))
+                        .bg(t.card_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(t.text_secondary)
+                                .child(status_line),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(t.text_muted)
+                                .child(format!(
+                                    "{}: {}",
+                                    s.model_cache_label,
+                                    truncate_chars(&cache_dir_str, 58)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("btn-model-download")
+                                .self_start()
+                                .px(px(11.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.accent)
+                                .hover(|st| st.bg(t.accent_hover))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.accent_text)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_model_download(cx);
+                                }))
+                                .child(s.model_btn_download),
+                        )
+                        .into_any_element()
+                }
+            },
+        };
 
         div()
             .id("overlay-ocr-lang")
@@ -1704,15 +2145,17 @@ impl MainView {
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.overlay = ActiveOverlay::None;
-                cx.notify();
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                if !busy {
+                    this.overlay = ActiveOverlay::None;
+                    cx.notify();
+                }
             }))
             .child(
                 div()
-                    .w(px(360.0))
-                    .max_h(px(380.0))
-                    .p(px(16.0))
+                    .w(px(470.0))
+                    .max_h(px(396.0))
+                    .p(px(15.0))
                     .rounded(px(10.0))
                     .bg(t.panel_bg)
                     .border_1()
@@ -1728,113 +2171,237 @@ impl MainView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(13.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_primary)
-                                    .child(s.ocr_lang_title),
+                                    .child(s.ocr_engine_modal_title),
                             )
-                            .child(
-                                div()
-                                    .id("btn-close-lang-modal")
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .hover(|st| st.bg(t.card_hover))
-                                    .cursor(CursorStyle::PointingHand)
-                                    .text_color(t.text_muted)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.overlay = ActiveOverlay::None;
-                                        cx.notify();
-                                    }))
-                                    .child("✕"),
-                            ),
+                            .when(!busy, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-close-lang-modal")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .hover(|st| st.bg(t.card_hover))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .text_color(t.text_muted)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.overlay = ActiveOverlay::None;
+                                            cx.notify();
+                                        }))
+                                        .child("✕"),
+                                )
+                            }),
                     )
                     .child(
                         div()
-                            .id("ocr-lang-scroll")
+                            .id("ocr-engine-modal-scroll")
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
+                            .gap(px(10.0))
                             .child(
+                                // Section 1: Engine Mode
                                 div()
-                                    .id("ocr-lang-opt-auto")
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(if is_auto { t.card_selected } else { t.card_bg })
-                                    .border_1()
-                                    .border_color(if is_auto { t.accent } else { t.border })
-                                    .hover(|st| st.bg(t.card_hover))
-                                    .cursor(CursorStyle::PointingHand)
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.select_ocr_language("auto".into(), cx);
-                                    }))
+                                    .flex_col()
+                                    .gap(px(5.0))
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
-                                            .text_color(t.text_primary)
-                                            .child(format!("{} (Windows Default)", s.ocr_lang_auto)),
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_muted)
+                                            .child(s.ocr_engine_section),
                                     )
-                                    .when(is_auto, |el| {
-                                        el.child(div().text_color(t.accent).child("✓"))
-                                    }),
+                                    .children(engine_choices.into_iter().map(
+                                        |(id, mode, title, desc)| {
+                                            let selected = current_engine == mode;
+                                            div()
+                                                .id(id)
+                                                .px(px(10.0))
+                                                .py(px(7.0))
+                                                .rounded(px(6.0))
+                                                .bg(if selected {
+                                                    t.card_selected
+                                                } else {
+                                                    t.card_bg
+                                                })
+                                                .border_1()
+                                                .border_color(if selected {
+                                                    t.accent
+                                                } else {
+                                                    t.border
+                                                })
+                                                .hover(|st| st.bg(t.card_hover))
+                                                .cursor(CursorStyle::PointingHand)
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_ocr_engine(mode, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                .text_color(t.text_primary)
+                                                                .child(title),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(t.text_muted)
+                                                                .child(desc),
+                                                        ),
+                                                )
+                                                .when(selected, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_color(t.accent)
+                                                            .child("✓"),
+                                                    )
+                                                })
+                                        },
+                                    )),
                             )
-                            .when(langs.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .p(px(10.0))
-                                        .text_size(px(12.0))
-                                        .text_color(t.warning)
-                                        .child(s.ocr_lang_none),
-                                )
-                            })
-                            .children(langs.into_iter().enumerate().map(|(idx, info)| {
-                                let selected = current.eq_ignore_ascii_case(&info.tag);
-                                let tag = info.tag.clone();
+                            .child(
+                                // Section 2: PP-OCRv6 Local Model Cache
                                 div()
-                                    .id(("ocr-lang-opt", idx))
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(if selected { t.card_selected } else { t.card_bg })
-                                    .border_1()
-                                    .border_color(if selected { t.accent } else { t.border })
-                                    .hover(|st| st.bg(t.card_hover))
-                                    .cursor(CursorStyle::PointingHand)
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_ocr_language(tag.clone(), cx);
-                                    }))
+                                    .flex_col()
+                                    .gap(px(5.0))
                                     .child(
                                         div()
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_muted)
+                                            .child(s.model_section_title),
+                                    )
+                                    .child(model_section),
+                            )
+                            .child(
+                                // Section 3: Windows OCR Fallback Language
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_muted)
+                                            .child(s.ocr_lang_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ocr-lang-opt-auto")
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(if is_auto_lang {
+                                                t.card_selected
+                                            } else {
+                                                t.card_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if is_auto_lang {
+                                                t.accent
+                                            } else {
+                                                t.border
+                                            })
+                                            .hover(|st| st.bg(t.card_hover))
+                                            .cursor(CursorStyle::PointingHand)
                                             .flex()
                                             .items_center()
-                                            .gap(px(8.0))
+                                            .justify_between()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.select_ocr_language("auto".into(), cx);
+                                            }))
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
+                                                    .text_size(px(12.0))
                                                     .text_color(t.text_primary)
-                                                    .child(info.display_name),
+                                                    .child(format!(
+                                                        "{} (Windows Default)",
+                                                        s.ocr_lang_auto
+                                                    )),
                                             )
+                                            .when(is_auto_lang, |el| {
+                                                el.child(div().text_color(t.accent).child("✓"))
+                                            }),
+                                    )
+                                    .when(langs.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .text_size(px(11.5))
+                                                .text_color(t.warning)
+                                                .child(s.ocr_lang_none),
+                                        )
+                                    })
+                                    .children(langs.into_iter().enumerate().map(|(idx, info)| {
+                                        let selected =
+                                            current_lang.eq_ignore_ascii_case(&info.tag);
+                                        let tag = info.tag.clone();
+                                        div()
+                                            .id(("ocr-lang-opt", idx))
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(if selected {
+                                                t.card_selected
+                                            } else {
+                                                t.card_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if selected {
+                                                t.accent
+                                            } else {
+                                                t.border
+                                            })
+                                            .hover(|st| st.bg(t.card_hover))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_ocr_language(tag.clone(), cx);
+                                            }))
                                             .child(
                                                 div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(t.text_muted)
-                                                    .child(info.tag),
-                                            ),
-                                    )
-                                    .when(selected, |el| {
-                                        el.child(div().text_color(t.accent).child("✓"))
-                                    })
-                            })),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(t.text_primary)
+                                                            .child(info.display_name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(t.text_muted)
+                                                            .child(info.tag),
+                                                    ),
+                                            )
+                                            .when(selected, |el| {
+                                                el.child(div().text_color(t.accent).child("✓"))
+                                            })
+                                    })),
+                            ),
                     ),
             )
     }
@@ -2448,13 +3015,13 @@ impl Render for MainView {
                 this.copy_to_clipboard(&txt, None, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
-                if this.overlay != ActiveOverlay::None && !this.is_update_busy() {
+                if this.overlay != ActiveOverlay::None && !this.is_overlay_locked() {
                     this.overlay = ActiveOverlay::None;
                     cx.notify();
                 }
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                if this.is_dialog_open || this.is_ocr_running {
+                if this.is_dialog_open || this.is_ocr_running || this.is_overlay_locked() {
                     return;
                 }
                 if let Some(path) = paths
