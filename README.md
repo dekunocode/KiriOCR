@@ -4,7 +4,7 @@ Windows 10/11 向けの超軽量・完全オフライン・単一実行ファイ
 
 ## 主な特徴
 - **3 つの入力経路**:
-  - **画面範囲切り抜き (`Ctrl+Shift+O`)**: `UpdateLayeredWindow` 暗転オーバーレイでドラッグ範囲選択 → 即 OCR
+  - **画面範囲切り抜き (`Ctrl+Alt+K`)**: `UpdateLayeredWindow` 暗転オーバーレイでドラッグ範囲選択 → 即 OCR（設定から `Ctrl+Alt+K` / `Ctrl+Alt+O` / `Alt+Shift+O` / `Off` に再起動なしで即時切替可能）
   - **クリップボード画像 (`Ctrl+V`)**: コピー済みスクリーンショットや画像ファイルをそのまま OCR
   - **画像ファイル (`Ctrl+O` / ドラッグ＆ドロップ)**: PNG / JPEG / BMP / WebP / TIFF / GIF 対応
 - **デュアル完全オフライン OCR エンジン（単一 exe 維持）**:

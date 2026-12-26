@@ -6,7 +6,7 @@
 
 ## 2. MVP スコープ（やること）
 1. **3 つの入力経路**:
-   - **画面範囲切り抜き**：グローバルホットキー（既定 `Ctrl+Shift+O`、トレイ/ボタン起動可）→ SlimRec 実績の `UpdateLayeredWindow`（32bit ARGB・くり抜き `alpha=1` でクリック貫通ゼロ）暗転オーバーレイでドラッグ範囲選択 → 切り抜き領域をキャプチャして即 OCR。
+   - **画面範囲切り抜き**：グローバルホットキー（既定 `Ctrl+Alt+K`、設定で `Ctrl+Alt+K` / `Ctrl+Alt+O` / `Alt+Shift+O` / `Off` に即時切替・トレイ/ボタン起動可）→ SlimRec 実績の `UpdateLayeredWindow`（32bit ARGB・くり抜き `alpha=1` でクリック貫通ゼロ）暗転オーバーレイでドラッグ範囲選択 → 切り抜き領域をキャプチャして即 OCR。
    - **クリップボード画像（`Ctrl+V`）**：スクリーンショットやコピー済み画像（`CF_DIB` / `CF_HDROP`）をそのまま OCR。
    - **画像ファイル（D&D / `rfd::AsyncFileDialog`）**：PNG / JPEG / BMP / WebP 等をドロップまたは選択して OCR。
 2. **Windows 標準オフライン OCR エンジン（`Windows.Media.Ocr`）**:

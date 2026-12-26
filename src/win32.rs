@@ -1,16 +1,18 @@
 //! Win32 helpers:
 //! - `HwndHandle` for `rfd::AsyncFileDialog::set_parent`
 //! - `UpdateLayeredWindow` 32-bit ARGB snipping overlay (cutout `alpha=1`, zero click-through)
-//! - Global hotkey (`Ctrl+Shift+O`) + system tray icon (`TaskbarCreated` auto re-register, sync `NIM_DELETE`)
+//! - Global hotkey (configurable, default `Ctrl+Alt+K`) + system tray icon (`TaskbarCreated` auto re-register, sync `NIM_DELETE`)
 
 use async_channel::Receiver;
+
+use crate::settings::CaptureHotkey;
 
 #[cfg(target_os = "windows")]
 use std::ffi::c_void;
 #[cfg(target_os = "windows")]
 use std::num::NonZeroIsize;
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 #[cfg(target_os = "windows")]
 use raw_window_handle::{
@@ -42,6 +44,11 @@ pub enum TrayEvent {
     OcrClipboard,
     ShowWindow,
     QuitApp,
+    HotkeyRegisterResult {
+        hotkey: CaptureHotkey,
+        ok: bool,
+        is_initial: bool,
+    },
 }
 
 #[cfg(target_os = "windows")]
@@ -969,11 +976,48 @@ fn run_snip_overlay_blocking(
 }
 
 // ============================================================================
-// Global Hotkey (`Ctrl+Shift+O`) + System Tray Resident Guard
+// Global Hotkey (configurable, default `Ctrl+Alt+K`) + System Tray Resident Guard
 // ============================================================================
 
 #[cfg(target_os = "windows")]
 const TRAY_ICON_ID: u32 = 1;
+#[cfg(target_os = "windows")]
+const WM_TRAYICON_MSG: u32 = 0x0400 + 1; // WM_USER + 1
+#[cfg(target_os = "windows")]
+const WM_UPDATE_HOTKEY_MSG: u32 = 0x0400 + 2; // WM_USER + 2
+
+pub fn tray_tooltip_text(hotkey: CaptureHotkey) -> String {
+    match hotkey {
+        CaptureHotkey::Off => "KiriOCR".to_string(),
+        _ => format!("KiriOCR ({})", hotkey.display_label()),
+    }
+}
+
+pub fn tray_snip_menu_label(is_ja: bool, hotkey: CaptureHotkey) -> String {
+    match (is_ja, hotkey) {
+        (true, CaptureHotkey::Off) => "画面範囲 OCR".to_string(),
+        (false, CaptureHotkey::Off) => "Capture Region OCR".to_string(),
+        (true, _) => format!("画面範囲 OCR ({})", hotkey.display_label()),
+        (false, _) => format!("Capture Region OCR ({})", hotkey.display_label()),
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn hotkey_win32_spec(
+    hotkey: CaptureHotkey,
+) -> Option<(windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS, u32)> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    };
+    const VK_K_KEY: u32 = 0x4B;
+    const VK_O_KEY: u32 = 0x4F;
+    match hotkey {
+        CaptureHotkey::CtrlAltK => Some((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_K_KEY)),
+        CaptureHotkey::CtrlAltO => Some((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_O_KEY)),
+        CaptureHotkey::AltShiftO => Some((MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_O_KEY)),
+        CaptureHotkey::Off => None,
+    }
+}
 
 pub struct TrayHotkeyGuard {
     #[cfg(target_os = "windows")]
@@ -982,24 +1026,28 @@ pub struct TrayHotkeyGuard {
     stopped: std::sync::Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     is_ja: std::sync::Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    desired_hotkey: std::sync::Arc<AtomicU8>,
 }
 
 impl TrayHotkeyGuard {
     #[cfg(target_os = "windows")]
-    pub fn start(is_ja: bool) -> (Self, Receiver<TrayEvent>) {
+    pub fn start(is_ja: bool, initial_hotkey: CaptureHotkey) -> (Self, Receiver<TrayEvent>) {
         let (tx, rx) = async_channel::unbounded();
         let hwnd_slot = std::sync::Arc::new(AtomicUsize::new(0));
         let stopped = std::sync::Arc::new(AtomicBool::new(false));
         let is_ja_flag = std::sync::Arc::new(AtomicBool::new(is_ja));
+        let desired_hotkey = std::sync::Arc::new(AtomicU8::new(initial_hotkey.to_u8()));
 
         let slot_clone = std::sync::Arc::clone(&hwnd_slot);
         let stopped_clone = std::sync::Arc::clone(&stopped);
         let ja_clone = std::sync::Arc::clone(&is_ja_flag);
+        let hotkey_clone = std::sync::Arc::clone(&desired_hotkey);
 
         let _ = std::thread::Builder::new()
             .name("kiriocr-tray".into())
             .spawn(move || {
-                run_tray_hotkey_thread(tx, slot_clone, stopped_clone, ja_clone);
+                run_tray_hotkey_thread(tx, slot_clone, stopped_clone, ja_clone, hotkey_clone);
             });
 
         (
@@ -1007,13 +1055,14 @@ impl TrayHotkeyGuard {
                 hwnd: hwnd_slot,
                 stopped,
                 is_ja: is_ja_flag,
+                desired_hotkey,
             },
             rx,
         )
     }
 
     #[cfg(not(target_os = "windows"))]
-    pub fn start(_is_ja: bool) -> (Self, Receiver<TrayEvent>) {
+    pub fn start(_is_ja: bool, _initial_hotkey: CaptureHotkey) -> (Self, Receiver<TrayEvent>) {
         let (_tx, rx) = async_channel::unbounded();
         (Self {}, rx)
     }
@@ -1023,6 +1072,29 @@ impl TrayHotkeyGuard {
         self.is_ja.store(is_ja, Ordering::Release);
         #[cfg(not(target_os = "windows"))]
         let _ = is_ja;
+    }
+
+    pub fn set_hotkey(&self, hotkey: CaptureHotkey) {
+        #[cfg(target_os = "windows")]
+        {
+            self.desired_hotkey.store(hotkey.to_u8(), Ordering::Release);
+            let raw = self.hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+                let hwnd = HWND(raw as *mut c_void);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_UPDATE_HOTKEY_MSG,
+                        WPARAM(hotkey.to_u8() as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = hotkey;
     }
 }
 
@@ -1065,16 +1137,17 @@ fn run_tray_hotkey_thread(
     hwnd_slot: std::sync::Arc<AtomicUsize>,
     stopped: std::sync::Arc<AtomicBool>,
     is_ja: std::sync::Arc<AtomicBool>,
+    desired_hotkey: std::sync::Arc<AtomicU8>,
 ) {
+    use std::cell::Cell;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Once;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
-    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
     use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -1084,14 +1157,12 @@ fn run_tray_hotkey_thread(
         RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetWindowLongPtrW,
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
         TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::PCWSTR;
 
     const HK_SNIP_OCR: i32 = 1;
-    const VK_O_KEY: u32 = 0x4F;
 
-    const WM_TRAYICON: u32 = WM_USER + 1;
     const CMD_SNIP: usize = 101;
     const CMD_CLIPBOARD: usize = 102;
     const CMD_SHOW: usize = 103;
@@ -1100,6 +1171,9 @@ fn run_tray_hotkey_thread(
     struct TrayState {
         tx: async_channel::Sender<TrayEvent>,
         is_ja: std::sync::Arc<AtomicBool>,
+        desired_hotkey: std::sync::Arc<AtomicU8>,
+        active_hotkey: Cell<CaptureHotkey>,
+        hotkey_registered: Cell<bool>,
         taskbar_created_msg: u32,
     }
 
@@ -1108,6 +1182,13 @@ fn run_tray_hotkey_thread(
             .encode_wide()
             .chain(Some(0))
             .collect()
+    }
+
+    fn write_tip(nid: &mut NOTIFYICONDATAW, hotkey: CaptureHotkey) {
+        let tip = to_wide(&tray_tooltip_text(hotkey));
+        let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
+        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        nid.szTip[copy_len] = 0;
     }
 
     unsafe fn load_embedded_tray_icon() -> HICON {
@@ -1130,21 +1211,30 @@ fn run_tray_hotkey_thread(
         unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() }
     }
 
-    unsafe fn add_tray_icon(hwnd: HWND) {
+    unsafe fn add_tray_icon(hwnd: HWND, hotkey: CaptureHotkey) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: TRAY_ICON_ID,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: WM_TRAYICON,
+            uCallbackMessage: WM_TRAYICON_MSG,
             hIcon: unsafe { load_embedded_tray_icon() },
             ..Default::default()
         };
-        let tip = to_wide("KiriOCR (Ctrl+Shift+O)");
-        let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
-        nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-        nid.szTip[copy_len] = 0;
+        write_tip(&mut nid, hotkey);
         let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+    }
+
+    unsafe fn update_tray_tooltip(hwnd: HWND, hotkey: CaptureHotkey) {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_TIP,
+            ..Default::default()
+        };
+        write_tip(&mut nid, hotkey);
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }
 
     unsafe fn remove_tray_icon(hwnd: HWND) {
@@ -1157,6 +1247,28 @@ fn run_tray_hotkey_thread(
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
     }
 
+    unsafe fn apply_hotkey(hwnd: HWND, state: &TrayState, target: CaptureHotkey, is_initial: bool) {
+        if state.hotkey_registered.get() {
+            let _ = unsafe { UnregisterHotKey(Some(hwnd), HK_SNIP_OCR) };
+            state.hotkey_registered.set(false);
+        }
+        state.active_hotkey.set(target);
+
+        let ok = if let Some((mods, vk)) = hotkey_win32_spec(target) {
+            let registered = unsafe { RegisterHotKey(Some(hwnd), HK_SNIP_OCR, mods, vk) }.is_ok();
+            state.hotkey_registered.set(registered);
+            registered
+        } else {
+            true
+        };
+
+        let _ = state.tx.send_blocking(TrayEvent::HotkeyRegisterResult {
+            hotkey: target,
+            ok,
+            is_initial,
+        });
+    }
+
     unsafe extern "system" fn tray_proc(
         hwnd: HWND,
         msg: u32,
@@ -1164,7 +1276,7 @@ fn run_tray_hotkey_thread(
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_TRAYICON => {
+            WM_TRAYICON_MSG => {
                 let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayState };
                 if !ptr.is_null() {
                     let state = unsafe { &*ptr };
@@ -1176,11 +1288,8 @@ fn run_tray_hotkey_thread(
                         WM_RBUTTONUP => unsafe {
                             if let Ok(menu) = CreatePopupMenu() {
                                 let ja = state.is_ja.load(Ordering::Acquire);
-                                let snip_lbl = to_wide(if ja {
-                                    "画面範囲 OCR (Ctrl+Shift+O)"
-                                } else {
-                                    "Capture Region OCR (Ctrl+Shift+O)"
-                                });
+                                let hotkey = state.active_hotkey.get();
+                                let snip_lbl = to_wide(&tray_snip_menu_label(ja, hotkey));
                                 let clip_lbl = to_wide(if ja {
                                     "クリップボード画像を OCR"
                                 } else {
@@ -1258,6 +1367,18 @@ fn run_tray_hotkey_thread(
                 }
                 LRESULT(0)
             }
+            WM_UPDATE_HOTKEY_MSG => {
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayState };
+                if !ptr.is_null() {
+                    let state = unsafe { &*ptr };
+                    let target = CaptureHotkey::from_u8(state.desired_hotkey.load(Ordering::Acquire));
+                    unsafe {
+                        apply_hotkey(hwnd, state, target, false);
+                        update_tray_tooltip(hwnd, target);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 unsafe {
                     remove_tray_icon(hwnd);
@@ -1278,7 +1399,7 @@ fn run_tray_hotkey_thread(
                     let state = unsafe { &*ptr };
                     if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
                         unsafe {
-                            add_tray_icon(hwnd);
+                            add_tray_icon(hwnd, state.active_hotkey.get());
                         }
                         return LRESULT(0);
                     }
@@ -1327,9 +1448,13 @@ fn run_tray_hotkey_thread(
 
     let taskbar_created_msg =
         unsafe { RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr())) };
+    let initial_hotkey = CaptureHotkey::from_u8(desired_hotkey.load(Ordering::Acquire));
     let state = Box::new(TrayState {
         tx: tx.clone(),
         is_ja,
+        desired_hotkey,
+        active_hotkey: Cell::new(initial_hotkey),
+        hotkey_registered: Cell::new(false),
         taskbar_created_msg,
     });
     hwnd_slot.store(hwnd.0 as usize, Ordering::Release);
@@ -1341,11 +1466,11 @@ fn run_tray_hotkey_thread(
         return;
     }
 
-    let mods = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *state) as isize);
-        let _ = RegisterHotKey(Some(hwnd), HK_SNIP_OCR, mods, VK_O_KEY);
-        add_tray_icon(hwnd);
+        let initial = CaptureHotkey::from_u8(state.desired_hotkey.load(Ordering::Acquire));
+        apply_hotkey(hwnd, &state, initial, true);
+        add_tray_icon(hwnd, initial);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1358,7 +1483,10 @@ fn run_tray_hotkey_thread(
         }
 
         remove_tray_icon(hwnd);
-        let _ = UnregisterHotKey(Some(hwnd), HK_SNIP_OCR);
+        if state.hotkey_registered.get() {
+            let _ = UnregisterHotKey(Some(hwnd), HK_SNIP_OCR);
+            state.hotkey_registered.set(false);
+        }
     }
     hwnd_slot.store(0, Ordering::Release);
 }
@@ -1366,6 +1494,47 @@ fn run_tray_hotkey_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_labels_reflect_configured_hotkey_preset() {
+        assert_eq!(tray_tooltip_text(CaptureHotkey::CtrlAltK), "KiriOCR (Ctrl+Alt+K)");
+        assert_eq!(tray_tooltip_text(CaptureHotkey::CtrlAltO), "KiriOCR (Ctrl+Alt+O)");
+        assert_eq!(tray_tooltip_text(CaptureHotkey::AltShiftO), "KiriOCR (Alt+Shift+O)");
+        assert_eq!(tray_tooltip_text(CaptureHotkey::Off), "KiriOCR");
+
+        assert_eq!(
+            tray_snip_menu_label(true, CaptureHotkey::CtrlAltK),
+            "画面範囲 OCR (Ctrl+Alt+K)"
+        );
+        assert_eq!(
+            tray_snip_menu_label(false, CaptureHotkey::CtrlAltO),
+            "Capture Region OCR (Ctrl+Alt+O)"
+        );
+        assert_eq!(tray_snip_menu_label(true, CaptureHotkey::Off), "画面範囲 OCR");
+        assert_eq!(tray_snip_menu_label(false, CaptureHotkey::Off), "Capture Region OCR");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn hotkey_win32_spec_maps_each_preset_correctly() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+        };
+
+        assert_eq!(
+            hotkey_win32_spec(CaptureHotkey::CtrlAltK),
+            Some((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x4B))
+        );
+        assert_eq!(
+            hotkey_win32_spec(CaptureHotkey::CtrlAltO),
+            Some((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x4F))
+        );
+        assert_eq!(
+            hotkey_win32_spec(CaptureHotkey::AltShiftO),
+            Some((MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x4F))
+        );
+        assert_eq!(hotkey_win32_spec(CaptureHotkey::Off), None);
+    }
 
     #[test]
     fn snip_overlay_pixels_always_have_nonzero_alpha_to_prevent_click_through() {

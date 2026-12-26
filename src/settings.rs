@@ -62,6 +62,59 @@ pub enum OcrEngineMode {
     WindowsOcr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CaptureHotkey {
+    /// `Ctrl+Alt+K` (default — avoids AMD Adrenalin's `Ctrl+Shift+O` conflict).
+    #[default]
+    #[serde(rename = "ctrl_alt_k")]
+    CtrlAltK,
+    /// `Ctrl+Alt+O`
+    #[serde(rename = "ctrl_alt_o")]
+    CtrlAltO,
+    /// `Alt+Shift+O`
+    #[serde(rename = "alt_shift_o")]
+    AltShiftO,
+    /// Disable global hotkey registration.
+    #[serde(rename = "off")]
+    Off,
+}
+
+impl CaptureHotkey {
+    pub const ALL: [Self; 4] = [Self::CtrlAltK, Self::CtrlAltO, Self::AltShiftO, Self::Off];
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::CtrlAltK => "Ctrl+Alt+K",
+            Self::CtrlAltO => "Ctrl+Alt+O",
+            Self::AltShiftO => "Alt+Shift+O",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::CtrlAltK => 0,
+            Self::CtrlAltO => 1,
+            Self::AltShiftO => 2,
+            Self::Off => 3,
+        }
+    }
+
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::CtrlAltK,
+            1 => Self::CtrlAltO,
+            2 => Self::AltShiftO,
+            3 => Self::Off,
+            _ => Self::CtrlAltK,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -71,6 +124,9 @@ pub struct Settings {
     pub ocr_engine: OcrEngineMode,
     /// OCR language tag (`"auto"`, `"ja"`, `"en-US"`, etc.).
     pub ocr_language: String,
+    /// Global hotkey preset for screen region capture.
+    #[serde(default)]
+    pub capture_hotkey: CaptureHotkey,
     pub auto_copy: bool,
     /// Quick Mode: silently copy after screen snip and show a 3-second floating mini card
     /// without raising the main window.
@@ -93,6 +149,7 @@ impl Default for Settings {
             format_mode: FormatMode::Standard,
             ocr_engine: OcrEngineMode::Auto,
             ocr_language: "auto".into(),
+            capture_hotkey: CaptureHotkey::CtrlAltK,
             auto_copy: true,
             quick_mode: false,
             append_mode: false,
@@ -226,6 +283,7 @@ mod tests {
             format_mode: FormatMode::TableTsv,
             ocr_engine: OcrEngineMode::OnnxPpOcr,
             ocr_language: "en-US".into(),
+            capture_hotkey: CaptureHotkey::AltShiftO,
             auto_copy: false,
             quick_mode: true,
             append_mode: true,
@@ -253,6 +311,7 @@ mod tests {
         let legacy = load_settings_from(&path);
         assert_eq!(legacy.ui_language, UiLanguage::En);
         assert_eq!(legacy.theme, ThemeMode::Light);
+        assert_eq!(legacy.capture_hotkey, CaptureHotkey::CtrlAltK);
         assert!(!legacy.quick_mode);
         assert!(!legacy.append_mode);
         assert!(legacy.show_source_preview);
@@ -262,6 +321,28 @@ mod tests {
         assert_eq!(load_settings_from(&path), Settings::default());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_hotkey_presets_roundtrip_and_default_to_ctrl_alt_k() {
+        assert_eq!(Settings::default().capture_hotkey, CaptureHotkey::CtrlAltK);
+        assert_eq!(CaptureHotkey::default(), CaptureHotkey::CtrlAltK);
+
+        let expected_wire = [
+            (CaptureHotkey::CtrlAltK, "\"ctrl_alt_k\"", "Ctrl+Alt+K", true),
+            (CaptureHotkey::CtrlAltO, "\"ctrl_alt_o\"", "Ctrl+Alt+O", true),
+            (CaptureHotkey::AltShiftO, "\"alt_shift_o\"", "Alt+Shift+O", true),
+            (CaptureHotkey::Off, "\"off\"", "Off", false),
+        ];
+
+        for (preset, json_val, label, enabled) in expected_wire {
+            assert_eq!(preset.display_label(), label);
+            assert_eq!(preset.is_enabled(), enabled);
+            assert_eq!(CaptureHotkey::from_u8(preset.to_u8()), preset);
+            assert_eq!(serde_json::to_string(&preset).unwrap(), json_val);
+            assert_eq!(serde_json::from_str::<CaptureHotkey>(json_val).unwrap(), preset);
+        }
+        assert_eq!(CaptureHotkey::from_u8(99), CaptureHotkey::CtrlAltK);
     }
 
     #[test]

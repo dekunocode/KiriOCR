@@ -1,7 +1,7 @@
 //! Main KiriOCR GPUI view:
 //! - Compact result editor with 3-mode instant switch (Standard / 1-Line / Table TSV) & auto-copy
 //! - Searchable history sidebar (up to 50 recent OCR captures with 1-click re-copy)
-//! - Three input paths: Screen region snip (`Ctrl+Shift+O`), Clipboard image (`Ctrl+V`), Image file (`Ctrl+O` / D&D)
+//! - Three input paths: Screen region snip (configurable global hotkey, default `Ctrl+Alt+K`), Clipboard image (`Ctrl+V`), Image file (`Ctrl+O` / D&D)
 //! - System tray residency, JA/EN UI, Dark/Light theme, and BoardDesk-grade SHA-256 self-updater
 
 use std::collections::HashMap;
@@ -20,7 +20,7 @@ use crate::formatter::{FormatMode, OcrDocument, clean_japanese_spaces, format_do
 use crate::history::{self, HistoryEntry, HistoryStore, format_relative_time};
 use crate::ocr::{self, OcrLanguageInfo, OcrRunResult, UsedOcrEngine};
 use crate::onnx_ocr::{self, ModelDownloadProgress, ModelInstallStatus};
-use crate::settings::{self, OcrEngineMode, Settings, StoredWindowBounds};
+use crate::settings::{self, CaptureHotkey, OcrEngineMode, Settings, StoredWindowBounds};
 use crate::ui::floating_toast::{
     FloatingToastAction, FloatingToastPayload, FloatingToastView, TOAST_LOGICAL_HEIGHT,
     TOAST_LOGICAL_WIDTH,
@@ -45,7 +45,9 @@ use crate::win32::{
 actions!(
     snap_main,
     [
-        TriggerSnip,
+        TriggerSnipCtrlAltK,
+        TriggerSnipCtrlAltO,
+        TriggerSnipAltShiftO,
         TriggerPasteOcr,
         TriggerOpenImage,
         TriggerCopyAll,
@@ -55,7 +57,9 @@ actions!(
 
 pub fn register_key_bindings(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-shift-o", TriggerSnip, Some("SnapMain")),
+        KeyBinding::new("ctrl-alt-k", TriggerSnipCtrlAltK, Some("SnapMain")),
+        KeyBinding::new("ctrl-alt-o", TriggerSnipCtrlAltO, Some("SnapMain")),
+        KeyBinding::new("alt-shift-o", TriggerSnipAltShiftO, Some("SnapMain")),
         KeyBinding::new("ctrl-v", TriggerPasteOcr, Some("SnapMain")),
         KeyBinding::new("ctrl-o", TriggerOpenImage, Some("SnapMain")),
         KeyBinding::new("ctrl-shift-c", TriggerCopyAll, Some("SnapMain")),
@@ -192,6 +196,7 @@ pub struct MainView {
     update_available: Option<UpdateInfo>,
     update_state: UpdateModalState,
     tray_guard: Option<TrayHotkeyGuard>,
+    hotkey_conflict: Option<CaptureHotkey>,
     force_quit: bool,
 }
 
@@ -302,8 +307,9 @@ impl MainView {
         })
         .detach();
 
-        // Start system tray + Ctrl+Shift+O global hotkey thread.
-        let (tray_guard, tray_rx) = TrayHotkeyGuard::start(s.is_ja);
+        let initial_hotkey = initial_settings.capture_hotkey;
+        // Start system tray + configurable global hotkey thread.
+        let (tray_guard, tray_rx) = TrayHotkeyGuard::start(s.is_ja, initial_hotkey);
         cx.spawn(async move |this, cx| {
             while let Ok(ev) = tray_rx.recv().await {
                 let alive = this
@@ -323,6 +329,24 @@ impl MainView {
                         }
                         TrayEvent::QuitApp => {
                             view.quit_app(cx);
+                        }
+                        TrayEvent::HotkeyRegisterResult {
+                            hotkey,
+                            ok,
+                            is_initial,
+                        } => {
+                            if ok {
+                                view.hotkey_conflict = None;
+                                if !is_initial {
+                                    let msg = view.strings().hotkey_applied_toast(hotkey);
+                                    view.set_toast(msg, StatusTone::Success, cx);
+                                }
+                            } else {
+                                view.hotkey_conflict = Some(hotkey);
+                                let msg = view.strings().hotkey_conflict_toast(hotkey);
+                                view.set_toast(msg, StatusTone::Warning, cx);
+                            }
+                            cx.notify();
                         }
                     })
                     .is_ok();
@@ -427,13 +451,14 @@ impl MainView {
             is_ocr_running: false,
             is_snipping: false,
             jp_banner_dismissed: false,
-            status_text: s.status_ready.into(),
+            status_text: s.status_ready_text(initial_hotkey).into(),
             status_tone: StatusTone::Neutral,
             toast_seq: 0,
             copied_flash: false,
             update_available: None,
             update_state: UpdateModalState::Idle,
             tray_guard: Some(tray_guard),
+            hotkey_conflict: None,
             force_quit: false,
         };
 
@@ -502,7 +527,10 @@ impl MainView {
                 let _ = this.update(cx, |view, cx| {
                     if view.toast_seq == seq {
                         view.copied_flash = false;
-                        view.status_text = view.strings().status_ready.into();
+                        view.status_text = view
+                            .strings()
+                            .status_ready_text(view.settings.capture_hotkey)
+                            .into();
                         view.status_tone = StatusTone::Neutral;
                         cx.notify();
                     }
@@ -726,7 +754,7 @@ impl MainView {
     }
 
     // ========================================================================
-    // Input Path 1: Screen Region Snip Overlay (`Ctrl+Shift+O`)
+    // Input Path 1: Screen Region Snip Overlay (configurable global hotkey)
     // ========================================================================
     fn start_snip_ocr(&mut self, shift_clicked: bool, cx: &mut Context<Self>) {
         if self.is_dialog_open || self.is_snipping || self.is_ocr_running || self.is_overlay_locked() {
@@ -1309,7 +1337,20 @@ impl MainView {
         if self.copied_flash {
             self.status_text = s.status_copied.into();
         } else if self.status_tone == StatusTone::Neutral && !self.is_ocr_running {
-            self.status_text = s.status_ready.into();
+            self.status_text = s.status_ready_text(self.settings.capture_hotkey).into();
+        }
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn select_capture_hotkey(&mut self, hotkey: CaptureHotkey, cx: &mut Context<Self>) {
+        self.settings.capture_hotkey = hotkey;
+        self.hotkey_conflict = None;
+        if let Some(guard) = &self.tray_guard {
+            guard.set_hotkey(hotkey);
+        }
+        if self.status_tone == StatusTone::Neutral && !self.is_ocr_running && !self.copied_flash {
+            self.status_text = self.strings().status_ready_text(hotkey).into();
         }
         self.persist_settings();
         cx.notify();
@@ -1623,6 +1664,7 @@ impl MainView {
             Some(info) => format!("{} (v{})", s.update_available_prefix, info.version).into(),
             None => format!("{} (v{CURRENT_VERSION})", s.tooltip_update).into(),
         };
+        let snip_tooltip: SharedString = s.tooltip_snip_text(self.settings.capture_hotkey).into();
         let settings_tooltip: SharedString = s.tooltip_settings.into();
         let engine_tooltip: SharedString = s.tooltip_ocr_engine.into();
         let quick_tooltip: SharedString = s.tooltip_quick_mode.into();
@@ -1695,6 +1737,12 @@ impl MainView {
                             .text_size(px(12.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.accent_text)
+                            .when(show_tooltips, |el| {
+                                el.tooltip(move |_, cx| {
+                                    let text = snip_tooltip.clone();
+                                    cx.new(|_| HoverTooltip { text, theme: t }).into()
+                                })
+                            })
                             .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
                                 this.start_snip_ocr(ev.modifiers().shift, cx);
                             }))
@@ -2697,7 +2745,7 @@ impl MainView {
                     .gap(px(10.0))
                     .text_size(px(11.0))
                     .text_color(t.text_muted)
-                    .child(s.status_hotkey_hint)
+                    .child(s.status_hotkey_hint_text(self.settings.capture_hotkey))
                     .child(format!("v{CURRENT_VERSION}")),
             )
     }
@@ -3236,17 +3284,22 @@ impl MainView {
         let quick_mode = self.settings.quick_mode;
         let close_to_tray = self.settings.close_to_tray;
         let auto_update = self.settings.auto_check_updates;
+        let current_hotkey = self.settings.capture_hotkey;
+        let conflict_msg = self
+            .hotkey_conflict
+            .filter(|&hk| hk == current_hotkey && hk.is_enabled())
+            .map(|hk| s.hotkey_conflict_inline(hk));
 
         type ToggleAction = Box<dyn Fn(&mut MainView, &mut Context<MainView>)>;
         let toggle_row = |id: &'static str,
                           title: &'static str,
-                          desc: &'static str,
+                          desc: SharedString,
                           checked: bool,
                           on_toggle: ToggleAction| {
             div()
                 .id(id)
                 .w_full()
-                .p(px(10.0))
+                .p(px(9.0))
                 .rounded(px(7.0))
                 .bg(t.card_bg)
                 .border_1()
@@ -3302,6 +3355,98 @@ impl MainView {
                 )
         };
 
+        let hotkey_section = div()
+            .w_full()
+            .p(px(9.0))
+            .rounded(px(7.0))
+            .bg(t.card_bg)
+            .border_1()
+            .border_color(if conflict_msg.is_some() {
+                t.warning
+            } else {
+                t.border
+            })
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .child(s.setting_capture_hotkey),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(t.text_muted)
+                            .child(s.setting_capture_hotkey_desc),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(CaptureHotkey::ALL.into_iter().map(|preset| {
+                        let active = current_hotkey == preset;
+                        let btn_id = match preset {
+                            CaptureHotkey::CtrlAltK => "hotkey-preset-ctrl-alt-k",
+                            CaptureHotkey::CtrlAltO => "hotkey-preset-ctrl-alt-o",
+                            CaptureHotkey::AltShiftO => "hotkey-preset-alt-shift-o",
+                            CaptureHotkey::Off => "hotkey-preset-off",
+                        };
+                        div()
+                            .id(btn_id)
+                            .flex_1()
+                            .h(px(28.0))
+                            .px(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(if active { t.accent } else { t.panel_bg })
+                            .border_1()
+                            .border_color(if active { t.accent } else { t.border })
+                            .hover(|st| {
+                                if active {
+                                    st.bg(t.accent_hover)
+                                } else {
+                                    st.bg(t.card_hover).border_color(t.accent)
+                                }
+                            })
+                            .cursor(CursorStyle::PointingHand)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(if active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                t.accent_text
+                            } else {
+                                t.text_primary
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_capture_hotkey(preset, cx);
+                            }))
+                            .child(preset.display_label())
+                    })),
+            )
+            .when_some(conflict_msg, |el, msg| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(t.warning)
+                        .child(msg),
+                )
+            });
+
         div()
             .id("overlay-settings")
             .absolute()
@@ -3317,15 +3462,15 @@ impl MainView {
             }))
             .child(
                 div()
-                    .w(px(452.0))
-                    .p(px(16.0))
+                    .w(px(464.0))
+                    .p(px(14.0))
                     .rounded(px(10.0))
                     .bg(t.panel_bg)
                     .border_1()
                     .border_color(t.border_subtle)
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -3355,10 +3500,11 @@ impl MainView {
                                     .child("✕"),
                             ),
                     )
+                    .child(hotkey_section)
                     .child(toggle_row(
                         "toggle-auto-copy",
                         s.setting_auto_copy,
-                        s.setting_auto_copy_desc,
+                        s.setting_auto_copy_desc.into(),
                         auto_copy,
                         Box::new(|this, cx| {
                             this.settings.auto_copy = !this.settings.auto_copy;
@@ -3369,7 +3515,7 @@ impl MainView {
                     .child(toggle_row(
                         "toggle-quick-mode-setting",
                         s.setting_quick_mode,
-                        s.setting_quick_mode_desc,
+                        s.setting_quick_mode_desc.into(),
                         quick_mode,
                         Box::new(|this, cx| {
                             this.toggle_quick_mode(cx);
@@ -3378,7 +3524,7 @@ impl MainView {
                     .child(toggle_row(
                         "toggle-close-to-tray",
                         s.setting_close_to_tray,
-                        s.setting_close_to_tray_desc,
+                        s.setting_close_to_tray_desc_text(current_hotkey).into(),
                         close_to_tray,
                         Box::new(|this, cx| {
                             this.settings.close_to_tray = !this.settings.close_to_tray;
@@ -3389,7 +3535,7 @@ impl MainView {
                     .child(toggle_row(
                         "toggle-auto-update",
                         s.setting_auto_update,
-                        s.setting_auto_update_desc,
+                        s.setting_auto_update_desc.into(),
                         auto_update,
                         Box::new(|this, cx| {
                             this.settings.auto_check_updates = !this.settings.auto_check_updates;
@@ -3833,7 +3979,21 @@ impl Render for MainView {
             .text_color(t.text_primary)
             .flex()
             .flex_col()
-            .on_action(cx.listener(|this, _: &TriggerSnip, _, cx| this.start_snip_ocr(false, cx)))
+            .on_action(cx.listener(|this, _: &TriggerSnipCtrlAltK, _, cx| {
+                if this.settings.capture_hotkey == CaptureHotkey::CtrlAltK {
+                    this.start_snip_ocr(false, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TriggerSnipCtrlAltO, _, cx| {
+                if this.settings.capture_hotkey == CaptureHotkey::CtrlAltO {
+                    this.start_snip_ocr(false, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TriggerSnipAltShiftO, _, cx| {
+                if this.settings.capture_hotkey == CaptureHotkey::AltShiftO {
+                    this.start_snip_ocr(false, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &TriggerPasteOcr, _, cx| {
                 this.start_clipboard_ocr(false, cx);
             }))

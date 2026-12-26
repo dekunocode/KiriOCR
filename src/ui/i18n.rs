@@ -1,7 +1,7 @@
 //! Bilingual UI strings (Japanese / English).
 
 use crate::formatter::FormatMode;
-use crate::settings::UiLanguage;
+use crate::settings::{CaptureHotkey, UiLanguage};
 
 pub struct Strings {
     pub is_ja: bool,
@@ -45,14 +45,12 @@ pub struct Strings {
     pub history_empty: &'static str,
     pub history_no_match: &'static str,
     pub editor_placeholder: &'static str,
-    pub status_ready: &'static str,
     pub status_processing: &'static str,
     pub status_copied: &'static str,
     pub status_ocr_done_copied: &'static str,
     pub status_ocr_done: &'static str,
     pub status_no_text: &'static str,
     pub status_snip_cancelled: &'static str,
-    pub status_hotkey_hint: &'static str,
     pub ocr_lang_auto: &'static str,
     pub ocr_lang_title: &'static str,
     pub ocr_lang_missing_ja: &'static str,
@@ -80,10 +78,11 @@ pub struct Strings {
     pub snip_hint: &'static str,
     pub drop_hint: &'static str,
     pub settings_title: &'static str,
+    pub setting_capture_hotkey: &'static str,
+    pub setting_capture_hotkey_desc: &'static str,
     pub setting_auto_copy: &'static str,
     pub setting_auto_copy_desc: &'static str,
     pub setting_close_to_tray: &'static str,
-    pub setting_close_to_tray_desc: &'static str,
     pub setting_auto_update: &'static str,
     pub setting_auto_update_desc: &'static str,
     pub tooltip_update: &'static str,
@@ -151,14 +150,12 @@ pub fn strings(lang: UiLanguage) -> Strings {
             history_empty: "まだOCR履歴はありません",
             history_no_match: "一致する履歴がありません",
             editor_placeholder: "ここに OCR 結果が表示されます（編集可能）",
-            status_ready: "待機中 · 画面範囲切り抜き / Ctrl+V / 画像ドロップに対応",
             status_processing: "OCR 解析中...",
             status_copied: "クリップボードにコピーしました",
             status_ocr_done_copied: "OCR完了 · 自動コピーしました",
             status_ocr_done: "OCR完了",
             status_no_text: "文字が検出されませんでした",
             status_snip_cancelled: "範囲選択をキャンセルしました",
-            status_hotkey_hint: "Ctrl+Shift+O: 範囲OCR",
             ocr_lang_auto: "自動",
             ocr_lang_title: "Windows OCR 認識言語 (フォールバック)",
             ocr_lang_missing_ja: "日本語 OCR パックが未導入です（PP-OCR モデルを導入するか Windows 設定で日本語を追加できます）",
@@ -186,10 +183,11 @@ pub fn strings(lang: UiLanguage) -> Strings {
             snip_hint: " ドラッグで OCR 範囲を選択 · Esc / 右クリックでキャンセル ",
             drop_hint: "ここに画像ファイルをドロップして OCR を実行",
             settings_title: "設定",
+            setting_capture_hotkey: "グローバルホットキー（範囲OCR）",
+            setting_capture_hotkey_desc: "他アプリと衝突する場合は変更または Off にできます（再起動不要・即時反映）",
             setting_auto_copy: "OCR 完了時に自動でコピー",
             setting_auto_copy_desc: "切り抜き・貼付・モード切替時に整形後テキストを自動コピーします",
             setting_close_to_tray: "✕ ボタンでタスクトレイに格納",
-            setting_close_to_tray_desc: "ウィンドウを閉じてもバックグラウンド常駐し Ctrl+Shift+O で即起動できます",
             setting_auto_update: "起動時に更新を自動確認（24時間間隔）",
             setting_auto_update_desc: "GitHub Releases から最新バージョンを確認します",
             tooltip_update: "更新を確認",
@@ -254,14 +252,12 @@ pub fn strings(lang: UiLanguage) -> Strings {
             history_empty: "No OCR history yet",
             history_no_match: "No matching history",
             editor_placeholder: "OCR text appears here (editable)",
-            status_ready: "Ready · Snip (Ctrl+Shift+O), Paste (Ctrl+V), or drop image",
             status_processing: "Running OCR...",
             status_copied: "Copied to clipboard",
             status_ocr_done_copied: "OCR complete · Auto-copied",
             status_ocr_done: "OCR complete",
             status_no_text: "No text detected in image",
             status_snip_cancelled: "Screen snip cancelled",
-            status_hotkey_hint: "Ctrl+Shift+O: Snip",
             ocr_lang_auto: "Auto",
             ocr_lang_title: "Windows OCR Language (Fallback)",
             ocr_lang_missing_ja: "Japanese OCR pack not installed (download PP-OCR model or add Japanese in Windows Settings)",
@@ -289,10 +285,11 @@ pub fn strings(lang: UiLanguage) -> Strings {
             snip_hint: " Drag to select OCR region · Esc or Right-click to cancel ",
             drop_hint: "Drop image file here to run OCR",
             settings_title: "Settings",
+            setting_capture_hotkey: "Global Hotkey (Region OCR)",
+            setting_capture_hotkey_desc: "Change or set to Off if it conflicts with another app (applies immediately)",
             setting_auto_copy: "Auto-copy after OCR",
             setting_auto_copy_desc: "Automatically copy formatted text after capture or mode switch",
             setting_close_to_tray: "Minimize to tray on close (✕)",
-            setting_close_to_tray_desc: "Keep KiriOCR running in the system tray for instant Ctrl+Shift+O snips",
             setting_auto_update: "Auto-check updates on startup (24h)",
             setting_auto_update_desc: "Check GitHub Releases for newer versions once per day",
             tooltip_update: "Check for updates",
@@ -323,5 +320,133 @@ pub fn mode_label(mode: FormatMode, s: &Strings) -> &'static str {
         FormatMode::Standard => s.mode_standard,
         FormatMode::SingleLine => s.mode_single_line,
         FormatMode::TableTsv => s.mode_table_tsv,
+    }
+}
+
+impl Strings {
+    pub fn status_ready_text(&self, hotkey: CaptureHotkey) -> String {
+        match (self.is_ja, hotkey) {
+            (true, CaptureHotkey::Off) => {
+                "待機中 · 画面範囲切り抜き / Ctrl+V / 画像ドロップに対応".to_string()
+            }
+            (true, _) => format!(
+                "待機中 · 画面範囲切り抜き ({}) / Ctrl+V / 画像ドロップに対応",
+                hotkey.display_label()
+            ),
+            (false, CaptureHotkey::Off) => {
+                "Ready · Snip, Paste (Ctrl+V), or drop image".to_string()
+            }
+            (false, _) => format!(
+                "Ready · Snip ({}), Paste (Ctrl+V), or drop image",
+                hotkey.display_label()
+            ),
+        }
+    }
+
+    pub fn status_hotkey_hint_text(&self, hotkey: CaptureHotkey) -> String {
+        match (self.is_ja, hotkey) {
+            (true, CaptureHotkey::Off) => "ホットキー: Off".to_string(),
+            (true, _) => format!("{}: 範囲OCR", hotkey.display_label()),
+            (false, CaptureHotkey::Off) => "Hotkey: Off".to_string(),
+            (false, _) => format!("{}: Snip", hotkey.display_label()),
+        }
+    }
+
+    pub fn tooltip_snip_text(&self, hotkey: CaptureHotkey) -> String {
+        match (self.is_ja, hotkey) {
+            (true, CaptureHotkey::Off) => {
+                "画面範囲を切り抜いて OCR（Shift+クリックで追記モード）".to_string()
+            }
+            (true, _) => format!(
+                "画面範囲を切り抜いて OCR ({} · Shift+クリックで追記モード)",
+                hotkey.display_label()
+            ),
+            (false, CaptureHotkey::Off) => {
+                "Capture screen region for OCR (Shift+Click for Append Mode)".to_string()
+            }
+            (false, _) => format!(
+                "Capture screen region for OCR ({} · Shift+Click for Append Mode)",
+                hotkey.display_label()
+            ),
+        }
+    }
+
+    pub fn setting_close_to_tray_desc_text(&self, hotkey: CaptureHotkey) -> String {
+        match (self.is_ja, hotkey) {
+            (true, CaptureHotkey::Off) => {
+                "ウィンドウを閉じてもバックグラウンド常駐しトレイから即起動できます".to_string()
+            }
+            (true, _) => format!(
+                "ウィンドウを閉じてもバックグラウンド常駐し {} で即起動できます",
+                hotkey.display_label()
+            ),
+            (false, CaptureHotkey::Off) => {
+                "Keep KiriOCR running in the system tray for instant tray snips".to_string()
+            }
+            (false, _) => format!(
+                "Keep KiriOCR running in the system tray for instant {} snips",
+                hotkey.display_label()
+            ),
+        }
+    }
+
+    pub fn hotkey_applied_toast(&self, hotkey: CaptureHotkey) -> String {
+        match (self.is_ja, hotkey) {
+            (true, CaptureHotkey::Off) => "グローバルホットキーを Off にしました".to_string(),
+            (true, _) => format!(
+                "グローバルホットキーを {} に変更しました",
+                hotkey.display_label()
+            ),
+            (false, CaptureHotkey::Off) => "Global hotkey disabled".to_string(),
+            (false, _) => format!("Global hotkey changed to {}", hotkey.display_label()),
+        }
+    }
+
+    pub fn hotkey_conflict_toast(&self, hotkey: CaptureHotkey) -> String {
+        if self.is_ja {
+            format!(
+                "{} の登録に失敗しました（他アプリと衝突している可能性があります）。設定から別キーへ変更してください",
+                hotkey.display_label()
+            )
+        } else {
+            format!(
+                "Failed to register {} (may conflict with another app). Choose another preset in Settings",
+                hotkey.display_label()
+            )
+        }
+    }
+
+    pub fn hotkey_conflict_inline(&self, hotkey: CaptureHotkey) -> String {
+        if self.is_ja {
+            format!(
+                "⚠ {} は他アプリと衝突して登録できませんでした。別のプリセットまたは Off を選択してください。",
+                hotkey.display_label()
+            )
+        } else {
+            format!(
+                "⚠ {} could not be registered (conflict with another app). Select another preset or Off.",
+                hotkey.display_label()
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_dependent_strings_reflect_active_preset_in_ja_and_en() {
+        let ja = strings(UiLanguage::Ja);
+        let en = strings(UiLanguage::En);
+
+        assert!(ja.status_hotkey_hint_text(CaptureHotkey::CtrlAltK).contains("Ctrl+Alt+K"));
+        assert!(en.status_hotkey_hint_text(CaptureHotkey::CtrlAltK).contains("Ctrl+Alt+K"));
+        assert!(en.status_ready_text(CaptureHotkey::CtrlAltO).contains("Ctrl+Alt+O"));
+        assert!(ja.setting_close_to_tray_desc_text(CaptureHotkey::AltShiftO).contains("Alt+Shift+O"));
+        assert!(!ja.status_ready_text(CaptureHotkey::Off).contains("Ctrl+Shift+O"));
+        assert!(!en.status_ready_text(CaptureHotkey::Off).contains("Ctrl+Shift+O"));
+        assert!(ja.status_hotkey_hint_text(CaptureHotkey::Off).contains("Off"));
+        assert!(en.status_hotkey_hint_text(CaptureHotkey::Off).contains("Off"));
     }
 }
