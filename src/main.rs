@@ -9,6 +9,7 @@ mod preprocess;
 mod settings;
 mod ui;
 mod updater;
+mod ux_logic;
 mod win32;
 
 use std::path::PathBuf;

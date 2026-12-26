@@ -33,6 +33,8 @@ pub struct OcrRunResult {
     pub elapsed_ms: u64,
     /// Set when `Auto` mode fell back from ONNX to Windows OCR due to a runtime error.
     pub fallback_notice: Option<String>,
+    /// Original RGBA source image used for preview overlays and history thumbnails.
+    pub source_image: RgbaImage,
 }
 
 #[cfg(target_os = "windows")]
@@ -205,6 +207,8 @@ pub fn recognize_windows_rgba_with_config(
     Ok(OcrDocument {
         language: actual_lang,
         lines,
+        image_width: img.width(),
+        image_height: img.height(),
     })
 }
 
@@ -253,27 +257,39 @@ pub fn recognize_rgba_with_engine(
     preferred_lang: &str,
 ) -> Result<OcrRunResult, String> {
     let start = Instant::now();
+    let (img_w, img_h) = img.dimensions();
+    let attach_dims = |mut doc: OcrDocument| -> OcrDocument {
+        if doc.image_width == 0 {
+            doc.image_width = img_w;
+        }
+        if doc.image_height == 0 {
+            doc.image_height = img_h;
+        }
+        doc
+    };
     match engine_mode {
         OcrEngineMode::WindowsOcr => {
-            let doc = recognize_windows_rgba_with_config(
+            let doc = attach_dims(recognize_windows_rgba_with_config(
                 img,
                 preferred_lang,
                 PreprocessConfig::windows_ocr(2600),
-            )?;
+            )?);
             Ok(OcrRunResult {
                 document: doc,
                 engine_used: UsedOcrEngine::WindowsOcr,
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 fallback_notice: None,
+                source_image: img.clone(),
             })
         }
         OcrEngineMode::OnnxPpOcr => {
-            let doc = onnx_ocr::recognize_rgba(img)?;
+            let doc = attach_dims(onnx_ocr::recognize_rgba(img)?);
             Ok(OcrRunResult {
                 document: doc,
                 engine_used: UsedOcrEngine::OnnxPpOcr,
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 fallback_notice: None,
+                source_image: img.clone(),
             })
         }
         OcrEngineMode::Auto => {
@@ -281,41 +297,46 @@ pub fn recognize_rgba_with_engine(
                 match onnx_ocr::recognize_rgba(img) {
                     Ok(doc) => {
                         return Ok(OcrRunResult {
-                            document: doc,
+                            document: attach_dims(doc),
                             engine_used: UsedOcrEngine::OnnxPpOcr,
                             elapsed_ms: start.elapsed().as_millis() as u64,
                             fallback_notice: None,
+                            source_image: img.clone(),
                         });
                     }
                     Err(onnx_err) => {
                         let win_start = Instant::now();
-                        let doc = recognize_windows_rgba_with_config(
-                            img,
-                            preferred_lang,
-                            PreprocessConfig::windows_ocr(2600),
-                        )
-                        .map_err(|win_err| {
-                            format!("ONNX OCR failed ({onnx_err}); Windows OCR fallback also failed ({win_err})")
-                        })?;
+                        let doc = attach_dims(
+                            recognize_windows_rgba_with_config(
+                                img,
+                                preferred_lang,
+                                PreprocessConfig::windows_ocr(2600),
+                            )
+                            .map_err(|win_err| {
+                                format!("ONNX OCR failed ({onnx_err}); Windows OCR fallback also failed ({win_err})")
+                            })?,
+                        );
                         return Ok(OcrRunResult {
                             document: doc,
                             engine_used: UsedOcrEngine::WindowsOcr,
                             elapsed_ms: win_start.elapsed().as_millis() as u64,
                             fallback_notice: Some(onnx_err),
+                            source_image: img.clone(),
                         });
                     }
                 }
             }
-            let doc = recognize_windows_rgba_with_config(
+            let doc = attach_dims(recognize_windows_rgba_with_config(
                 img,
                 preferred_lang,
                 PreprocessConfig::windows_ocr(2600),
-            )?;
+            )?);
             Ok(OcrRunResult {
                 document: doc,
                 engine_used: UsedOcrEngine::WindowsOcr,
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 fallback_notice: None,
+                source_image: img.clone(),
             })
         }
     }

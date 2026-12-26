@@ -363,9 +363,12 @@ pub fn recognize_rgba_with_config(
         .run_from_image(&dyn_img)
         .map_err(|e| format!("ONNX PP-OCR inference failed: {e}"))?;
 
-    Ok(results_to_document(&results, |x, y, w, h| {
+    let mut doc = results_to_document(&results, |x, y, w, h| {
         pre.map_rect_to_original(x, y, w, h)
-    }))
+    });
+    doc.image_width = img.width();
+    doc.image_height = img.height();
+    Ok(doc)
 }
 
 fn polygon_aabb(res: &PureOcrResult) -> Option<(f32, f32, f32, f32)> {
@@ -421,6 +424,8 @@ pub fn results_to_document(
         return OcrDocument {
             language: "PP-OCRv6".into(),
             lines: Vec::new(),
+            image_width: 0,
+            image_height: 0,
         };
     }
 
@@ -500,6 +505,8 @@ pub fn results_to_document(
     OcrDocument {
         language: "PP-OCRv6".into(),
         lines,
+        image_width: 0,
+        image_height: 0,
     }
 }
 

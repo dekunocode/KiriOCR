@@ -62,6 +62,8 @@ pub enum TextAreaEvent {
     Changed,
     Escape,
     PasteImageRequested,
+    /// Emitted when the user hovers or moves the cursor onto a different logical line (0-based).
+    ActiveLineChanged(Option<usize>),
 }
 
 pub struct TextArea {
@@ -72,12 +74,16 @@ pub struct TextArea {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
-    last_lines: Vec<(Range<usize>, ShapedLine)>,
+    /// `(logical_line_idx, byte_range_in_content, shaped_line)`
+    last_lines: Vec<(usize, Range<usize>, ShapedLine)>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
     scroll_offset_y: Pixels,
     scroll_to_cursor: bool,
     is_selecting: bool,
+    hovered_logical_line: Option<usize>,
+    last_emitted_active_line: Option<usize>,
+    external_highlight_line: Option<usize>,
     theme: Theme,
 }
 
@@ -110,6 +116,9 @@ impl TextArea {
             scroll_offset_y: px(0.0),
             scroll_to_cursor: false,
             is_selecting: false,
+            hovered_logical_line: None,
+            last_emitted_active_line: None,
+            external_highlight_line: None,
             theme,
         }
     }
@@ -126,6 +135,8 @@ impl TextArea {
         self.marked_range = None;
         self.scroll_offset_y = px(0.0);
         self.scroll_to_cursor = false;
+        self.hovered_logical_line = None;
+        self.last_emitted_active_line = None;
         cx.notify();
     }
 
@@ -137,6 +148,41 @@ impl TextArea {
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
+    }
+
+    pub fn set_external_highlight_line(&mut self, line: Option<usize>, cx: &mut Context<Self>) {
+        if self.external_highlight_line != line {
+            self.external_highlight_line = line;
+            cx.notify();
+        }
+    }
+
+    fn emit_active_line_if_changed(&mut self, line: Option<usize>, cx: &mut Context<Self>) {
+        if self.last_emitted_active_line != line {
+            self.last_emitted_active_line = line;
+            cx.emit(TextAreaEvent::ActiveLineChanged(line));
+        }
+    }
+
+    fn logical_line_for_mouse_position(&self, pos: Point<Pixels>) -> Option<usize> {
+        if self.content.is_empty() || self.last_lines.is_empty() {
+            return None;
+        }
+        let bounds = self.last_bounds.as_ref()?;
+        if pos.x < bounds.left()
+            || pos.x > bounds.right()
+            || pos.y < bounds.top()
+            || pos.y > bounds.bottom()
+        {
+            return None;
+        }
+        let lh = f32::from(self.last_line_height).max(1.0);
+        let rel_y = f32::from(pos.y - bounds.top() + self.scroll_offset_y);
+        if rel_y < 0.0 {
+            return None;
+        }
+        let visual_idx = (rel_y / lh) as usize;
+        self.last_lines.get(visual_idx).map(|(logical, _, _)| *logical)
     }
 
     fn cursor_offset(&self) -> usize {
@@ -175,6 +221,12 @@ impl TextArea {
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
         self.scroll_to_cursor = true;
+        let active_line = if self.content.is_empty() {
+            None
+        } else {
+            Some(self.line_and_col_for_offset(clamped).0)
+        };
+        self.emit_active_line_if_changed(active_line, cx);
         cx.notify();
     }
 
@@ -190,6 +242,12 @@ impl TextArea {
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
         self.scroll_to_cursor = true;
+        let active_line = if self.content.is_empty() {
+            None
+        } else {
+            Some(self.line_and_col_for_offset(clamped).0)
+        };
+        self.emit_active_line_if_changed(active_line, cx);
         cx.notify();
     }
 
@@ -256,7 +314,7 @@ impl TextArea {
         } else {
             ((rel_y / lh) as usize).min(self.last_lines.len() - 1)
         };
-        let (range, shaped) = &self.last_lines[line_idx];
+        let (_, range, shaped) = &self.last_lines[line_idx];
         let rel_x = (pos.x - bounds.left()).max(px(0.0));
         let col = shaped.closest_index_for_x(rel_x).min(range.len());
         (range.start + col).min(self.content.len())
@@ -426,6 +484,25 @@ impl TextArea {
         if self.is_selecting {
             let idx = self.index_for_mouse_position(event.position);
             self.select_to(idx, cx);
+        } else {
+            let hovered = self.logical_line_for_mouse_position(event.position);
+            if hovered != self.hovered_logical_line {
+                self.hovered_logical_line = hovered;
+                let active = hovered.or_else(|| {
+                    (!self.content.is_empty())
+                        .then(|| self.line_and_col_for_offset(self.cursor_offset()).0)
+                });
+                self.emit_active_line_if_changed(active, cx);
+            }
+        }
+    }
+
+    fn on_hover(&mut self, &hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !hovered && self.hovered_logical_line.is_some() {
+            self.hovered_logical_line = None;
+            let fallback = (!self.content.is_empty() && !self.selected_range.is_empty())
+                .then(|| self.line_and_col_for_offset(self.cursor_offset()).0);
+            self.emit_active_line_if_changed(fallback, cx);
         }
     }
 
@@ -559,7 +636,7 @@ impl EntityInputHandler for TextArea {
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
         let lh = self.last_line_height;
-        for (li, (lr, shaped)) in self.last_lines.iter().enumerate() {
+        for (li, (_, lr, shaped)) in self.last_lines.iter().enumerate() {
             if range.start >= lr.start && range.start <= lr.end {
                 let start_x = shaped.x_for_index(range.start - lr.start);
                 let end_col = range.end.min(lr.end) - lr.start;
@@ -588,12 +665,14 @@ struct TextAreaElement {
     area: Entity<TextArea>,
     accent: Hsla,
     selection_bg: Hsla,
+    highlight_bg: Hsla,
     placeholder_color: Hsla,
 }
 
 struct TextAreaPrepaint {
-    lines: Vec<(Range<usize>, ShapedLine)>,
+    lines: Vec<(usize, Range<usize>, ShapedLine)>,
     placeholder_line: Option<ShapedLine>,
+    line_highlights: Vec<PaintQuad>,
     selections: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     line_height: Pixels,
@@ -648,7 +727,9 @@ impl Element for TextAreaElement {
         let wrap_width = (bounds.size.width - px(4.0)).max(px(40.0));
 
         let ranges = area.line_ranges();
-        let mut shaped_lines: Vec<(Range<usize>, ShapedLine)> = Vec::with_capacity(ranges.len());
+        let ext_highlight = area.external_highlight_line;
+        let mut shaped_lines: Vec<(usize, Range<usize>, ShapedLine)> =
+            Vec::with_capacity(ranges.len());
 
         let build_runs = |slice_range: &Range<usize>| -> Vec<TextRun> {
             let slice_len = slice_range.len();
@@ -695,13 +776,13 @@ impl Element for TextAreaElement {
 
         // Soft-wrap each logical line to `wrap_width` while keeping exact UTF-8 byte ranges
         // into `area.content` so selection, cursor, and IME bounds stay 100% accurate.
-        for r in &ranges {
+        for (logical_idx, r) in ranges.iter().enumerate() {
             if r.is_empty() {
                 let runs = build_runs(r);
                 let shaped = window
                     .text_system()
                     .shape_line(SharedString::default(), font_size, &runs, None);
-                shaped_lines.push((r.clone(), shaped));
+                shaped_lines.push((logical_idx, r.clone(), shaped));
                 continue;
             }
 
@@ -718,7 +799,7 @@ impl Element for TextAreaElement {
                 );
 
                 if rem_shaped.width <= wrap_width {
-                    shaped_lines.push((rem_range, rem_shaped));
+                    shaped_lines.push((logical_idx, rem_range, rem_shaped));
                     break;
                 }
 
@@ -767,7 +848,7 @@ impl Element for TextAreaElement {
                     &seg_runs,
                     None,
                 );
-                shaped_lines.push((seg_range, seg_shaped));
+                shaped_lines.push((logical_idx, seg_range, seg_shaped));
                 seg_start = seg_end;
             }
         }
@@ -793,7 +874,7 @@ impl Element for TextAreaElement {
 
         let mut cursor_line_idx = 0;
         let mut cursor_x = px(0.0);
-        for (li, (r, shaped)) in shaped_lines.iter().enumerate() {
+        for (li, (_, r, shaped)) in shaped_lines.iter().enumerate() {
             if cursor_idx >= r.start && cursor_idx <= r.end {
                 cursor_line_idx = li;
                 cursor_x = shaped.x_for_index(cursor_idx - r.start);
@@ -814,6 +895,22 @@ impl Element for TextAreaElement {
             (line_height * (shaped_lines.len() as f32) - bounds.size.height).max(px(0.0));
         scroll_y = scroll_y.clamp(px(0.0), max_scroll);
 
+        let mut line_highlights = Vec::new();
+        if let Some(hl_logical) = ext_highlight {
+            for (li, (logical_idx, _, _)) in shaped_lines.iter().enumerate() {
+                if *logical_idx == hl_logical {
+                    let y = bounds.top() + line_height * (li as f32) - scroll_y;
+                    line_highlights.push(fill(
+                        Bounds::from_corners(
+                            point(bounds.left(), y),
+                            point(bounds.right(), y + line_height),
+                        ),
+                        self.highlight_bg,
+                    ));
+                }
+            }
+        }
+
         let mut selections = Vec::new();
         let cursor = if selected_range.is_empty() {
             let y = bounds.top() + cursor_top - scroll_y;
@@ -825,7 +922,7 @@ impl Element for TextAreaElement {
                 self.accent,
             ))
         } else {
-            for (li, (r, shaped)) in shaped_lines.iter().enumerate() {
+            for (li, (_, r, shaped)) in shaped_lines.iter().enumerate() {
                 if selected_range.end < r.start || selected_range.start > r.end {
                     continue;
                 }
@@ -853,6 +950,7 @@ impl Element for TextAreaElement {
         TextAreaPrepaint {
             lines: shaped_lines,
             placeholder_line,
+            line_highlights,
             selections,
             cursor,
             line_height,
@@ -881,13 +979,16 @@ impl Element for TextAreaElement {
         let scroll_y = prepaint.scroll_offset_y;
 
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            for hl in prepaint.line_highlights.drain(..) {
+                window.paint_quad(hl);
+            }
             for sel in prepaint.selections.drain(..) {
                 window.paint_quad(sel);
             }
             if let Some(ph) = prepaint.placeholder_line.take() {
                 let _ = ph.paint(bounds.origin, lh, gpui::TextAlign::Left, None, window, cx);
             } else {
-                for (li, (_, shaped)) in prepaint.lines.iter().enumerate() {
+                for (li, (_, _, shaped)) in prepaint.lines.iter().enumerate() {
                     let y = bounds.top() + lh * (li as f32) - scroll_y;
                     if y + lh < bounds.top() || y > bounds.bottom() {
                         continue;
@@ -961,6 +1062,7 @@ impl Render for TextArea {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_hover(cx.listener(Self::on_hover))
             .on_scroll(cx.listener(Self::on_scroll_wheel))
             .text_size(px(13.5))
             .line_height(px(22.0))
@@ -969,6 +1071,7 @@ impl Render for TextArea {
                 area: cx.entity(),
                 accent: self.theme.accent,
                 selection_bg: self.theme.selection_bg,
+                highlight_bg: self.theme.accent_soft,
                 placeholder_color: self.theme.text_muted,
             })
     }

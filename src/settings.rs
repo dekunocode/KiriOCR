@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::formatter::FormatMode;
 use crate::ui::theme::ThemeMode;
 
-pub const DEFAULT_WINDOW_WIDTH: f32 = 840.0;
-pub const DEFAULT_WINDOW_HEIGHT: f32 = 560.0;
-pub const MIN_WINDOW_WIDTH: f32 = 640.0;
-pub const MIN_WINDOW_HEIGHT: f32 = 440.0;
+pub const DEFAULT_WINDOW_WIDTH: f32 = 920.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 580.0;
+pub const MIN_WINDOW_WIDTH: f32 = 720.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 460.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum UiLanguage {
@@ -72,6 +72,13 @@ pub struct Settings {
     /// OCR language tag (`"auto"`, `"ja"`, `"en-US"`, etc.).
     pub ocr_language: String,
     pub auto_copy: bool,
+    /// Quick Mode: silently copy after screen snip and show a 3-second floating mini card
+    /// without raising the main window.
+    pub quick_mode: bool,
+    /// Append Mode: append new OCR output onto the previous result with a newline.
+    pub append_mode: bool,
+    /// Show side-by-side source image preview with interactive line bounding boxes.
+    pub show_source_preview: bool,
     pub close_to_tray: bool,
     pub auto_check_updates: bool,
     pub last_update_check_epoch: u64,
@@ -87,6 +94,9 @@ impl Default for Settings {
             ocr_engine: OcrEngineMode::Auto,
             ocr_language: "auto".into(),
             auto_copy: true,
+            quick_mode: false,
+            append_mode: false,
+            show_source_preview: true,
             close_to_tray: true,
             auto_check_updates: true,
             last_update_check_epoch: 0,
@@ -217,6 +227,9 @@ mod tests {
             ocr_engine: OcrEngineMode::OnnxPpOcr,
             ocr_language: "en-US".into(),
             auto_copy: false,
+            quick_mode: true,
+            append_mode: true,
+            show_source_preview: false,
             close_to_tray: false,
             auto_check_updates: false,
             last_update_check_epoch: 1_700_000_123,
@@ -230,6 +243,19 @@ mod tests {
         };
         save_settings_to(&path, &custom).unwrap();
         assert_eq!(load_settings_from(&path), custom);
+
+        // Legacy v0.1.0 JSON without quick_mode / append_mode / show_source_preview -> backward compatible
+        fs::write(
+            &path,
+            r#"{"ui_language":"en","theme":"light","format_mode":"standard","auto_copy":true}"#,
+        )
+        .unwrap();
+        let legacy = load_settings_from(&path);
+        assert_eq!(legacy.ui_language, UiLanguage::En);
+        assert_eq!(legacy.theme, ThemeMode::Light);
+        assert!(!legacy.quick_mode);
+        assert!(!legacy.append_mode);
+        assert!(legacy.show_source_preview);
 
         // Corrupt JSON -> safe default fallback
         fs::write(&path, "{ invalid json").unwrap();

@@ -4,12 +4,15 @@
 //! - Three input paths: Screen region snip (`Ctrl+Shift+O`), Clipboard image (`Ctrl+V`), Image file (`Ctrl+O` / D&D)
 //! - System tray residency, JA/EN UI, Dark/Light theme, and BoardDesk-grade SHA-256 self-updater
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
-    KeyBinding, MouseButton, SharedString, Window, actions, div, prelude::*, px,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle,
+    Focusable, KeyBinding, MouseButton, ObjectFit, RenderImage, SharedString, Window, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, actions, div, img, point, prelude::*, px, size,
 };
 
 use crate::capture::{self, ClipboardImagePayload};
@@ -18,16 +21,25 @@ use crate::history::{self, HistoryEntry, HistoryStore, format_relative_time};
 use crate::ocr::{self, OcrLanguageInfo, OcrRunResult, UsedOcrEngine};
 use crate::onnx_ocr::{self, ModelDownloadProgress, ModelInstallStatus};
 use crate::settings::{self, OcrEngineMode, Settings, StoredWindowBounds};
+use crate::ui::floating_toast::{
+    FloatingToastAction, FloatingToastPayload, FloatingToastView, TOAST_LOGICAL_HEIGHT,
+    TOAST_LOGICAL_WIDTH,
+};
 use crate::ui::i18n::{self, Strings, mode_label};
+use crate::ui::source_preview::{SourcePreviewEvent, SourcePreviewView};
 use crate::ui::text_area::{TextArea, TextAreaEvent};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::Theme;
 use crate::updater::{
     self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress, VerifiedUpdate,
 };
+use crate::ux_logic::{
+    SmartActionChip, append_ocr_text, compact_url_label, compute_line_overlay_boxes,
+    detect_smart_chip, rgba_to_render_image,
+};
 use crate::win32::{
-    HwndHandle, TrayEvent, TrayHotkeyGuard, extract_hwnd, pick_region_overlay,
-    restore_and_focus_window, show_window,
+    HwndHandle, TrayEvent, TrayHotkeyGuard, extract_hwnd, is_window_visible, pick_region_overlay,
+    position_popup_topmost_noactivate, primary_work_area, restore_and_focus_window, show_window,
 };
 
 actions!(
@@ -131,6 +143,22 @@ struct OcrTaskOutput {
     result: Result<OcrRunResult, String>,
 }
 
+const PREVIEW_MAX_SIDE: u32 = 1200;
+const THUMB_DISPLAY_MAX_SIDE: u32 = 160;
+
+fn position_toast_window(window: &mut Window, cx: &mut App) {
+    let scale = window.scale_factor().max(1.0);
+    let (work_x, work_y, work_w, work_h) = primary_work_area();
+    let phys_w = (TOAST_LOGICAL_WIDTH * scale).round() as i32;
+    let phys_h = (TOAST_LOGICAL_HEIGHT * scale).round() as i32;
+    let margin = (16.0 * scale).round() as i32;
+    let x = work_x + (work_w - phys_w - margin).max(0);
+    let y = work_y + (work_h - phys_h - margin).max(0);
+    position_popup_topmost_noactivate(extract_hwnd(window), x, y, phys_w, phys_h);
+    window.bounds_changed(cx);
+    window.refresh();
+}
+
 pub struct MainView {
     focus_handle: FocusHandle,
     main_hwnd: Option<HwndHandle>,
@@ -140,9 +168,18 @@ pub struct MainView {
     model_status: ModelInstallStatus,
     model_download_state: ModelDownloadUiState,
     active_doc: Option<OcrDocument>,
+    /// Ordered OCR documents contributing to the current editor buffer (length > 1 after append).
+    active_doc_segments: Vec<OcrDocument>,
+    /// Starting logical line index in `result_editor` corresponding to `active_doc`'s line 0.
+    preview_line_offset: usize,
     active_history_id: Option<u64>,
+    source_preview: Entity<SourcePreviewView>,
+    thumb_cache: HashMap<String, Arc<RenderImage>>,
     result_editor: Entity<TextArea>,
     search_input: Entity<TextInput>,
+    floating_toast_window: Option<WindowHandle<FloatingToastView>>,
+    last_engine_tag: String,
+    last_was_appended: bool,
     overlay: ActiveOverlay,
     is_dialog_open: bool,
     is_ocr_running: bool,
@@ -177,6 +214,7 @@ impl MainView {
         let s = i18n::strings(initial_settings.ui_language);
 
         let history_store = history::load_history();
+        let source_preview = cx.new(|_| SourcePreviewView::new(theme));
         let result_editor = cx.new(|cx| {
             TextArea::new("snap-ocr-editor", s.editor_placeholder, theme, cx)
         });
@@ -190,7 +228,32 @@ impl MainView {
             )
         });
 
-        // Subscribe to editor edits & image-paste requests.
+        // Subscribe to source-preview hover & single-line click-to-copy events.
+        cx.subscribe(
+            &source_preview,
+            |this, _, event: &SourcePreviewEvent, cx| match event {
+                SourcePreviewEvent::HoveredLine(line_opt) => {
+                    let editor_line = line_opt.map(|l| l.saturating_add(this.preview_line_offset));
+                    this.result_editor.update(cx, |ed, cx| {
+                        ed.set_external_highlight_line(editor_line, cx);
+                    });
+                }
+                SourcePreviewEvent::ClickedLine { line_index, text } => {
+                    let s = this.strings();
+                    let preview = truncate_chars(text, 34);
+                    let msg = format!(
+                        "{} #{}: {}",
+                        s.status_line_copied_prefix,
+                        line_index + 1,
+                        preview
+                    );
+                    this.copy_to_clipboard(text, Some(msg), cx);
+                }
+            },
+        )
+        .detach();
+
+        // Subscribe to editor edits, line hover/selection sync, & image-paste requests.
         cx.subscribe(&result_editor, |this, _, event: &TextAreaEvent, cx| match event {
             TextAreaEvent::Changed => {
                 if let Some(id) = this.active_history_id {
@@ -208,7 +271,17 @@ impl MainView {
                 }
             }
             TextAreaEvent::PasteImageRequested => {
-                this.start_clipboard_ocr(cx);
+                this.start_clipboard_ocr(false, cx);
+            }
+            TextAreaEvent::ActiveLineChanged(line_opt) => {
+                let preview_line = if this.settings.format_mode == FormatMode::SingleLine {
+                    None
+                } else {
+                    line_opt.and_then(|l| l.checked_sub(this.preview_line_offset))
+                };
+                this.source_preview.update(cx, |prev, cx| {
+                    prev.set_external_highlight_line(preview_line, cx);
+                });
             }
         })
         .detach();
@@ -224,7 +297,7 @@ impl MainView {
                 cx.notify();
             }
             TextInputEvent::PasteImageRequested => {
-                this.start_clipboard_ocr(cx);
+                this.start_clipboard_ocr(false, cx);
             }
         })
         .detach();
@@ -235,10 +308,14 @@ impl MainView {
             while let Ok(ev) = tray_rx.recv().await {
                 let alive = this
                     .update(cx, |view, cx| match ev {
-                        TrayEvent::StartSnip => view.start_snip_ocr(cx),
+                        TrayEvent::StartSnip => view.start_snip_ocr(false, cx),
                         TrayEvent::OcrClipboard => {
-                            restore_and_focus_window(view.main_hwnd);
-                            view.start_clipboard_ocr(cx);
+                            let silent =
+                                view.settings.quick_mode && !is_window_visible(view.main_hwnd);
+                            if !silent {
+                                restore_and_focus_window(view.main_hwnd);
+                            }
+                            view.start_clipboard_ocr(silent, cx);
                         }
                         TrayEvent::ShowWindow => {
                             restore_and_focus_window(view.main_hwnd);
@@ -281,6 +358,51 @@ impl MainView {
 
         let initial_model_status = onnx_ocr::check_model_status();
 
+        // Preload existing history thumbnails off the UI thread so rendering never blocks on disk I/O.
+        let thumb_files_to_load: Vec<String> = history_store
+            .entries
+            .iter()
+            .filter_map(|e| e.thumb_file.clone())
+            .collect();
+        if !thumb_files_to_load.is_empty() {
+            let (thumb_tx, thumb_rx) =
+                async_channel::bounded::<Vec<(String, Arc<RenderImage>, (u32, u32))>>(1);
+            let _ = std::thread::Builder::new()
+                .name("kiriocr-thumbs".into())
+                .spawn(move || {
+                    let mut loaded = Vec::new();
+                    for tf in thumb_files_to_load {
+                        if let Some(path) = history::thumb_path(&tf)
+                            && let Ok(img) = image::open(&path)
+                        {
+                            let rgba = img.to_rgba8();
+                            let dims = rgba.dimensions();
+                            let render = rgba_to_render_image(&rgba, THUMB_DISPLAY_MAX_SIDE);
+                            loaded.push((tf, render, dims));
+                        }
+                    }
+                    let _ = thumb_tx.send_blocking(loaded);
+                });
+            cx.spawn(async move |this, cx| {
+                if let Ok(loaded) = thumb_rx.recv().await {
+                    let _ = this.update(cx, |view, cx| {
+                        for (tf, render, _) in loaded {
+                            view.thumb_cache.insert(tf, render);
+                        }
+                        // If the currently active history entry has a thumbnail and no preview yet, load it.
+                        if !view.source_preview.read(cx).has_image()
+                            && let Some(active_id) = view.active_history_id
+                            && let Some(entry) = view.history.get(active_id).cloned()
+                        {
+                            view.load_preview_from_history_entry(&entry, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+
         let mut view = Self {
             focus_handle,
             main_hwnd,
@@ -290,9 +412,16 @@ impl MainView {
             model_status: initial_model_status,
             model_download_state: ModelDownloadUiState::Idle,
             active_doc: None,
+            active_doc_segments: Vec::new(),
+            preview_line_offset: 0,
             active_history_id: None,
+            source_preview,
+            thumb_cache: HashMap::new(),
             result_editor,
             search_input,
+            floating_toast_window: None,
+            last_engine_tag: String::new(),
+            last_was_appended: false,
             overlay: ActiveOverlay::None,
             is_dialog_open: false,
             is_ocr_running: false,
@@ -313,9 +442,11 @@ impl MainView {
             view.start_file_ocr(img_path, cx);
         } else if let Some(first) = view.history.entries.first().cloned() {
             view.active_history_id = Some(first.id);
-            view.active_doc = Some(first.document);
+            view.active_doc = Some(first.document.clone());
+            view.active_doc_segments = vec![first.document.clone()];
             view.result_editor
-                .update(cx, |ed, cx| ed.set_text_silent(first.text, cx));
+                .update(cx, |ed, cx| ed.set_text_silent(first.text.clone(), cx));
+            view.load_preview_from_history_entry(&first, cx);
         }
 
         if auto_check_now {
@@ -413,8 +544,17 @@ impl MainView {
             cx.notify();
             false
         } else {
+            self.close_floating_toast(cx);
             self.shutdown_resources();
             true
+        }
+    }
+
+    fn close_floating_toast(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.floating_toast_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
         }
     }
 
@@ -430,14 +570,165 @@ impl MainView {
             return;
         }
         self.force_quit = true;
+        self.close_floating_toast(cx);
         self.shutdown_resources();
         cx.quit();
+    }
+
+    fn build_toast_payload(&self, text: String) -> FloatingToastPayload {
+        FloatingToastPayload {
+            theme_mode: self.settings.theme,
+            ui_language: self.settings.ui_language,
+            active_mode: self.settings.format_mode,
+            engine_tag: self.last_engine_tag.clone(),
+            text,
+            is_appended: self.last_was_appended,
+        }
+    }
+
+    fn show_floating_toast(&mut self, text: String, cx: &mut Context<Self>) {
+        let payload = self.build_toast_payload(text);
+
+        if let Some(handle) = self.floating_toast_window {
+            let updated = handle.update(cx, |toast, window, cx| {
+                toast.update_payload(payload.clone(), window, cx);
+                position_toast_window(window, cx);
+            });
+            if updated.is_ok() {
+                return;
+            }
+            self.floating_toast_window = None;
+        }
+
+        let (action_tx, action_rx) = async_channel::unbounded::<FloatingToastAction>();
+        // Non-(0,0) initial origin near bottom-right avoids GPUI's fallback to a large default window.
+        let (work_x, work_y, work_w, work_h) = primary_work_area();
+        let init_x = (work_x + work_w - TOAST_LOGICAL_WIDTH as i32 - 24).max(120) as f32;
+        let init_y = (work_y + work_h - TOAST_LOGICAL_HEIGHT as i32 - 24).max(120) as f32;
+        let initial_bounds = Bounds::new(
+            point(px(init_x), px(init_y)),
+            size(px(TOAST_LOGICAL_WIDTH), px(TOAST_LOGICAL_HEIGHT)),
+        );
+
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(initial_bounds)),
+                window_min_size: None,
+                titlebar: None,
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                position_toast_window(window, cx);
+                cx.new(|cx| FloatingToastView::new(payload, action_tx, window, cx))
+            },
+        );
+
+        cx.spawn(async move |this, cx| {
+            let Ok(handle) = open_task.await else {
+                return;
+            };
+            let registered = this
+                .update(cx, |view, cx| {
+                    if let Some(prev) = view.floating_toast_window.replace(handle) {
+                        let _ = prev.update(cx, |_, window, _| window.remove_window());
+                    }
+                    // Re-apply exact DPI-scaled bottom-right topmost placement after platform window init.
+                    let _ = handle.update(cx, |_, window, cx| {
+                        position_toast_window(window, cx);
+                    });
+                })
+                .is_ok();
+            if !registered {
+                cx.update(|cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+                return;
+            }
+
+            while let Ok(action) = action_rx.recv().await {
+                let keep = this
+                    .update(cx, |view, cx| match action {
+                        FloatingToastAction::SwitchMode(mode) => {
+                            view.set_format_mode_internal(mode, true, cx);
+                            if let Some(toast_handle) = view.floating_toast_window {
+                                let new_text = view.result_editor.read(cx).text().to_string();
+                                let next_payload = view.build_toast_payload(new_text);
+                                let _ = toast_handle.update(cx, |toast, window, cx| {
+                                    toast.update_payload(next_payload, window, cx);
+                                    position_toast_window(window, cx);
+                                });
+                            }
+                        }
+                        FloatingToastAction::OpenMain => {
+                            view.floating_toast_window = None;
+                            restore_and_focus_window(view.main_hwnd);
+                            cx.notify();
+                        }
+                        FloatingToastAction::Closed => {
+                            if view.floating_toast_window == Some(handle) {
+                                view.floating_toast_window = None;
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !keep
+                    || matches!(
+                        action,
+                        FloatingToastAction::OpenMain | FloatingToastAction::Closed
+                    )
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn load_preview_from_history_entry(&mut self, entry: &HistoryEntry, cx: &mut Context<Self>) {
+        let boxes = compute_line_overlay_boxes(&entry.document);
+        let Some(tf) = entry.thumb_file.as_deref() else {
+            self.source_preview
+                .update(cx, |prev, cx| prev.set_content(None, (0, 0), Vec::new(), cx));
+            return;
+        };
+
+        if let Some(path) = history::thumb_path(tf)
+            && let Ok(img) = image::open(&path)
+        {
+            let rgba = img.to_rgba8();
+            let (tw, th) = rgba.dimensions();
+            let dims = if entry.document.image_width > 0 && entry.document.image_height > 0 {
+                (entry.document.image_width, entry.document.image_height)
+            } else {
+                (tw, th)
+            };
+            let render = rgba_to_render_image(&rgba, PREVIEW_MAX_SIDE);
+            self.source_preview
+                .update(cx, |prev, cx| prev.set_content(Some(render), dims, boxes, cx));
+        } else {
+            self.source_preview
+                .update(cx, |prev, cx| prev.set_content(None, (0, 0), Vec::new(), cx));
+        }
+    }
+
+    fn drop_cached_thumbs(&mut self, thumb_files: &[String], cx: &mut Context<Self>) {
+        for tf in thumb_files {
+            if let Some(img) = self.thumb_cache.remove(tf) {
+                cx.drop_image(img, None);
+            }
+        }
     }
 
     // ========================================================================
     // Input Path 1: Screen Region Snip Overlay (`Ctrl+Shift+O`)
     // ========================================================================
-    fn start_snip_ocr(&mut self, cx: &mut Context<Self>) {
+    fn start_snip_ocr(&mut self, shift_clicked: bool, cx: &mut Context<Self>) {
         if self.is_dialog_open || self.is_snipping || self.is_ocr_running || self.is_overlay_locked() {
             return;
         }
@@ -446,10 +737,14 @@ impl MainView {
         cx.notify();
 
         let hwnd = self.main_hwnd;
-        let hint = self.strings().snip_hint.to_string();
+        let was_visible = is_window_visible(hwnd);
+        let s = self.strings();
+        let hint = s.snip_hint.to_string();
+        let append_hint = s.snip_append_hint.to_string();
+        let initial_append = self.settings.append_mode || shift_clicked;
         let engine_mode = self.settings.ocr_engine;
         let lang = self.settings.ocr_language.clone();
-        let region_prefix = self.strings().source_region_prefix.to_string();
+        let region_prefix = s.source_region_prefix.to_string();
 
         // Hide main window briefly so it never obscures the area the user wants to OCR.
         show_window(hwnd, false);
@@ -459,16 +754,25 @@ impl MainView {
                 .timer(Duration::from_millis(140))
                 .await;
 
-            let rect_opt = pick_region_overlay(hint).recv().await.ok().flatten();
-            let Some(rect) = rect_opt else {
+            let sel_opt = pick_region_overlay(hint, append_hint, initial_append)
+                .recv()
+                .await
+                .ok()
+                .flatten();
+            let Some(selection) = sel_opt else {
                 let _ = this.update(cx, |view, cx| {
                     view.is_snipping = false;
-                    restore_and_focus_window(view.main_hwnd);
+                    if was_visible {
+                        restore_and_focus_window(view.main_hwnd);
+                    }
                     let msg = view.strings().status_snip_cancelled;
                     view.set_toast(msg, StatusTone::Warning, cx);
                 });
                 return;
             };
+
+            let rect = selection.rect;
+            let effective_append = initial_append || selection.shift_held;
 
             // Give DWM a moment to remove the layered snip overlay before BitBlt.
             cx.background_executor()
@@ -506,13 +810,18 @@ impl MainView {
             if let Ok(output) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
                     view.is_ocr_running = false;
-                    restore_and_focus_window(view.main_hwnd);
-                    view.apply_ocr_output(output, cx);
+                    let silent_quick = view.settings.quick_mode;
+                    if !silent_quick {
+                        restore_and_focus_window(view.main_hwnd);
+                    }
+                    view.apply_ocr_output(output, effective_append, silent_quick, was_visible, cx);
                 });
             } else {
                 let _ = this.update(cx, |view, cx| {
                     view.is_ocr_running = false;
-                    restore_and_focus_window(view.main_hwnd);
+                    if was_visible && !view.settings.quick_mode {
+                        restore_and_focus_window(view.main_hwnd);
+                    }
                     cx.notify();
                 });
             }
@@ -523,7 +832,7 @@ impl MainView {
     // ========================================================================
     // Input Path 2: Clipboard Image OCR (`Ctrl+V`)
     // ========================================================================
-    fn start_clipboard_ocr(&mut self, cx: &mut Context<Self>) {
+    fn start_clipboard_ocr(&mut self, silent_quick: bool, cx: &mut Context<Self>) {
         if self.is_dialog_open || self.is_snipping || self.is_ocr_running || self.is_overlay_locked() {
             return;
         }
@@ -536,6 +845,8 @@ impl MainView {
         let engine_mode = self.settings.ocr_engine;
         let lang = self.settings.ocr_language.clone();
         let source_clip = self.strings().source_clipboard.to_string();
+        let effective_append = self.settings.append_mode;
+        let was_visible = is_window_visible(self.main_hwnd);
 
         let (tx, rx) = async_channel::bounded::<OcrTaskOutput>(1);
         let _ = std::thread::Builder::new()
@@ -574,7 +885,7 @@ impl MainView {
             if let Ok(output) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
                     view.is_ocr_running = false;
-                    view.apply_ocr_output(output, cx);
+                    view.apply_ocr_output(output, effective_append, silent_quick, was_visible, cx);
                 });
             } else {
                 let _ = this.update(cx, |view, cx| {
@@ -638,6 +949,7 @@ impl MainView {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.display().to_string());
+        let effective_append = self.settings.append_mode;
 
         let (tx, rx) = async_channel::bounded::<OcrTaskOutput>(1);
         let _ = std::thread::Builder::new()
@@ -654,7 +966,7 @@ impl MainView {
             if let Ok(output) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
                     view.is_ocr_running = false;
-                    view.apply_ocr_output(output, cx);
+                    view.apply_ocr_output(output, effective_append, false, true, cx);
                 });
             } else {
                 let _ = this.update(cx, |view, cx| {
@@ -666,17 +978,35 @@ impl MainView {
         .detach();
     }
 
-    fn apply_ocr_output(&mut self, output: OcrTaskOutput, cx: &mut Context<Self>) {
+    fn apply_ocr_output(
+        &mut self,
+        output: OcrTaskOutput,
+        append_mode: bool,
+        silent_quick: bool,
+        was_visible: bool,
+        cx: &mut Context<Self>,
+    ) {
         let s = self.strings();
         match output.result {
             Ok(run) => {
                 let doc = run.document;
                 if doc.is_empty() {
+                    if silent_quick && was_visible {
+                        restore_and_focus_window(self.main_hwnd);
+                    }
                     self.set_toast(s.status_no_text, StatusTone::Warning, cx);
                     return;
                 }
                 let mode = self.settings.format_mode;
                 let formatted = format_document(&doc, mode);
+                let existing_text = self.result_editor.read(cx).text().to_string();
+                let did_append = append_mode && !existing_text.trim().is_empty();
+                let final_text = if did_append {
+                    append_ocr_text(&existing_text, &formatted)
+                } else {
+                    formatted.clone()
+                };
+
                 let engine_tag = match run.engine_used {
                     UsedOcrEngine::OnnxPpOcr => "PP-OCRv6".to_string(),
                     UsedOcrEngine::WindowsOcr => {
@@ -689,32 +1019,85 @@ impl MainView {
                 };
                 let elapsed_s = run.elapsed_ms as f64 / 1000.0;
 
-                let entry = self.history.push_entry(
+                // Save lightweight PNG thumbnail & warm both sidebar thumb cache and live source preview.
+                let preview_dims = run.source_image.dimensions();
+                let preview_render = rgba_to_render_image(&run.source_image, PREVIEW_MAX_SIDE);
+                let next_id = self.history.peek_next_id();
+                let thumb_file = history::save_thumbnail(next_id, &run.source_image).ok();
+                if let Some(tf) = &thumb_file {
+                    let thumb_render = rgba_to_render_image(&run.source_image, THUMB_DISPLAY_MAX_SIDE);
+                    self.thumb_cache.insert(tf.clone(), thumb_render);
+                }
+
+                let overlay_boxes = compute_line_overlay_boxes(&doc);
+                self.source_preview.update(cx, |prev, cx| {
+                    prev.set_content(Some(preview_render), preview_dims, overlay_boxes, cx);
+                });
+
+                let (entry, evicted_thumbs) = self.history.push_entry_with_thumb(
                     output.source_label,
                     &engine_tag,
                     mode,
                     doc.clone(),
-                    &formatted,
+                    &final_text,
+                    thumb_file,
                 );
+                if !evicted_thumbs.is_empty() {
+                    history::delete_thumbnails(&evicted_thumbs);
+                    self.drop_cached_thumbs(&evicted_thumbs, cx);
+                }
                 let _ = history::save_history(&self.history);
 
+                if did_append {
+                    self.preview_line_offset = existing_text
+                        .trim_end_matches(['\r', '\n'])
+                        .lines()
+                        .count();
+                    self.active_doc_segments.push(doc.clone());
+                } else {
+                    self.preview_line_offset = 0;
+                    self.active_doc_segments = vec![doc.clone()];
+                }
                 self.active_history_id = Some(entry.id);
                 self.active_doc = Some(doc);
-                self.result_editor
-                    .update(cx, |ed, cx| ed.set_text_silent(formatted.clone(), cx));
+                self.last_engine_tag = engine_tag.clone();
+                self.last_was_appended = did_append;
+                self.result_editor.update(cx, |ed, cx| {
+                    ed.set_external_highlight_line(None, cx);
+                    ed.set_text_silent(final_text.clone(), cx);
+                });
 
-                if self.settings.auto_copy {
-                    let msg = format!(
-                        "{} ({engine_tag} · {elapsed_s:.2}s)",
-                        s.status_ocr_done_copied
-                    );
-                    self.copy_to_clipboard(&formatted, Some(msg), cx);
+                let show_quick_toast = silent_quick || self.settings.quick_mode;
+                if show_quick_toast {
+                    let msg = if did_append {
+                        format!("{} ({engine_tag} · {elapsed_s:.2}s)", s.status_appended_copied)
+                    } else {
+                        format!(
+                            "{} ({engine_tag} · {elapsed_s:.2}s)",
+                            s.status_ocr_done_copied
+                        )
+                    };
+                    self.copy_to_clipboard(&final_text, Some(msg), cx);
+                    self.show_floating_toast(final_text, cx);
+                } else if self.settings.auto_copy || did_append {
+                    let msg = if did_append {
+                        format!("{} ({engine_tag} · {elapsed_s:.2}s)", s.status_appended_copied)
+                    } else {
+                        format!(
+                            "{} ({engine_tag} · {elapsed_s:.2}s)",
+                            s.status_ocr_done_copied
+                        )
+                    };
+                    self.copy_to_clipboard(&final_text, Some(msg), cx);
                 } else {
                     let msg = format!("{} ({engine_tag} · {elapsed_s:.2}s)", s.status_ocr_done);
                     self.set_toast(msg, StatusTone::Success, cx);
                 }
             }
             Err(err) => {
+                if silent_quick && was_visible {
+                    restore_and_focus_window(self.main_hwnd);
+                }
                 self.set_toast(err, StatusTone::Danger, cx);
             }
         }
@@ -724,13 +1107,39 @@ impl MainView {
     // Formatting Modes, History, Theme, Language, Settings
     // ========================================================================
     fn set_format_mode(&mut self, mode: FormatMode, cx: &mut Context<Self>) {
+        self.set_format_mode_internal(mode, false, cx);
+    }
+
+    fn set_format_mode_internal(
+        &mut self,
+        mode: FormatMode,
+        force_copy: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.settings.format_mode == mode && self.active_doc.is_none() {
             return;
         }
         self.settings.format_mode = mode;
         self.persist_settings();
 
-        let new_text = if let Some(doc) = &self.active_doc {
+        let new_text = if !self.active_doc_segments.is_empty() {
+            let mut combined = String::new();
+            let mut offset = 0usize;
+            let last_idx = self.active_doc_segments.len().saturating_sub(1);
+            for (idx, seg) in self.active_doc_segments.iter().enumerate() {
+                let part = format_document(seg, mode);
+                if idx == last_idx {
+                    offset = if combined.trim().is_empty() {
+                        0
+                    } else {
+                        combined.trim_end_matches(['\r', '\n']).lines().count()
+                    };
+                }
+                combined = append_ocr_text(&combined, &part);
+            }
+            self.preview_line_offset = offset;
+            Some(combined)
+        } else if let Some(doc) = &self.active_doc {
             Some(format_document(doc, mode))
         } else {
             let current = self.result_editor.read(cx).text().to_string();
@@ -756,7 +1165,7 @@ impl MainView {
                 self.history.update_entry_text(id, mode, &text);
                 let _ = history::save_history(&self.history);
             }
-            if self.settings.auto_copy && !text.is_empty() {
+            if (self.settings.auto_copy || force_copy) && !text.is_empty() {
                 let s = self.strings();
                 let label = mode_label(mode, &s);
                 let msg = format!("{label} · {}", s.status_copied);
@@ -775,10 +1184,32 @@ impl MainView {
         };
         self.active_history_id = Some(entry.id);
         self.active_doc = Some(entry.document.clone());
+        self.active_doc_segments = vec![entry.document.clone()];
+        let total_lines = entry.text.trim_end_matches(['\r', '\n']).lines().count();
+        let doc_lines = crate::formatter::clean_lines(&entry.document).len();
+        self.preview_line_offset = if entry.mode == FormatMode::Standard && total_lines > doc_lines {
+            total_lines - doc_lines
+        } else {
+            0
+        };
         self.settings.format_mode = entry.mode;
-        self.result_editor
-            .update(cx, |ed, cx| ed.set_text_silent(entry.text.clone(), cx));
+        self.result_editor.update(cx, |ed, cx| {
+            ed.set_external_highlight_line(None, cx);
+            ed.set_text_silent(entry.text.clone(), cx);
+        });
+        self.load_preview_from_history_entry(&entry, cx);
         cx.notify();
+    }
+
+    fn toggle_pin_history_entry(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some((_, evicted_thumbs)) = self.history.toggle_pin(id) {
+            if !evicted_thumbs.is_empty() {
+                history::delete_thumbnails(&evicted_thumbs);
+                self.drop_cached_thumbs(&evicted_thumbs, cx);
+            }
+            let _ = history::save_history(&self.history);
+            cx.notify();
+        }
     }
 
     fn copy_history_entry(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -788,7 +1219,11 @@ impl MainView {
     }
 
     fn delete_history_entry(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.history.remove(id) {
+        if let Some(removed) = self.history.remove_entry(id) {
+            if let Some(tf) = removed.thumb_file {
+                history::delete_thumbnails(std::slice::from_ref(&tf));
+                self.drop_cached_thumbs(std::slice::from_ref(&tf), cx);
+            }
             if self.active_history_id == Some(id) {
                 self.active_history_id = None;
             }
@@ -798,15 +1233,60 @@ impl MainView {
     }
 
     fn clear_history(&mut self, cx: &mut Context<Self>) {
-        self.history.clear();
-        self.active_history_id = None;
-        let _ = history::save_history(&self.history);
+        let (cleared_any, removed_thumbs) = self.history.clear_unpinned();
+        if cleared_any {
+            history::delete_thumbnails(&removed_thumbs);
+            self.drop_cached_thumbs(&removed_thumbs, cx);
+            if let Some(active_id) = self.active_history_id
+                && self.history.get(active_id).is_none()
+            {
+                self.active_history_id = None;
+            }
+            let _ = history::save_history(&self.history);
+            if !self.history.entries.is_empty() {
+                let msg = self.strings().status_cleared_unpinned;
+                self.set_toast(msg, StatusTone::Neutral, cx);
+                return;
+            }
+            cx.notify();
+        }
+    }
+
+    fn toggle_quick_mode(&mut self, cx: &mut Context<Self>) {
+        self.settings.quick_mode = !self.settings.quick_mode;
+        self.persist_settings();
         cx.notify();
+    }
+
+    fn toggle_append_mode(&mut self, cx: &mut Context<Self>) {
+        self.settings.append_mode = !self.settings.append_mode;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn toggle_source_preview(&mut self, cx: &mut Context<Self>) {
+        self.settings.show_source_preview = !self.settings.show_source_preview;
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn open_smart_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        match updater::open_url_in_browser(url) {
+            Ok(()) => {
+                let msg = format!("{}: {}", self.strings().status_url_opened, compact_url_label(url, 36));
+                self.set_toast(msg, StatusTone::Success, cx);
+            }
+            Err(err) => {
+                self.set_toast(err, StatusTone::Danger, cx);
+            }
+        }
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.settings.theme = self.settings.theme.toggle();
         let theme = self.settings.theme.to_theme();
+        self.source_preview
+            .update(cx, |prev, cx| prev.set_theme(theme, cx));
         self.result_editor
             .update(cx, |ed, cx| ed.set_theme(theme, cx));
         self.search_input
@@ -1145,6 +1625,10 @@ impl MainView {
         };
         let settings_tooltip: SharedString = s.tooltip_settings.into();
         let engine_tooltip: SharedString = s.tooltip_ocr_engine.into();
+        let quick_tooltip: SharedString = s.tooltip_quick_mode.into();
+        let append_tooltip: SharedString = s.tooltip_append_mode.into();
+        let quick_on = self.settings.quick_mode;
+        let append_on = self.settings.append_mode;
         let ocr_engine_label = self.current_ocr_engine_badge(s);
         let ppocr_active = self.is_ppocr_effectively_active() && self.model_status.is_installed();
         let theme_label = if t.is_dark { "Dark" } else { "Light" };
@@ -1153,27 +1637,27 @@ impl MainView {
         div()
             .w_full()
             .h(px(46.0))
-            .px(px(12.0))
+            .px(px(10.0))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .bg(t.bar_bg)
             .border_b_1()
             .border_color(t.border)
             .child(
-                // Left: Brand + 3 primary input actions
+                // Left: Brand + 3 primary input actions + Quick/Append mode toggles
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .flex_shrink_0()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .mr(px(4.0))
+                            .gap(px(5.0))
+                            .mr(px(2.0))
                             .child(
                                 div()
                                     .size(px(20.0))
@@ -1191,7 +1675,7 @@ impl MainView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_primary)
                                     .child("KiriOCR"),
@@ -1201,7 +1685,7 @@ impl MainView {
                         div()
                             .id("btn-snip-ocr")
                             .h(px(28.0))
-                            .px(px(10.0))
+                            .px(px(9.0))
                             .rounded(px(6.0))
                             .bg(t.accent)
                             .hover(|st| st.bg(t.accent_hover))
@@ -1211,14 +1695,16 @@ impl MainView {
                             .text_size(px(12.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.accent_text)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_snip_ocr(cx)))
+                            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, _, cx| {
+                                this.start_snip_ocr(ev.modifiers().shift, cx);
+                            }))
                             .child(s.btn_snip),
                     )
                     .child(
                         div()
                             .id("btn-paste-ocr")
                             .h(px(28.0))
-                            .px(px(9.0))
+                            .px(px(8.0))
                             .rounded(px(6.0))
                             .bg(t.card_bg)
                             .border_1()
@@ -1229,14 +1715,16 @@ impl MainView {
                             .items_center()
                             .text_size(px(12.0))
                             .text_color(t.text_primary)
-                            .on_click(cx.listener(|this, _, _, cx| this.start_clipboard_ocr(cx)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_clipboard_ocr(false, cx);
+                            }))
                             .child(s.btn_paste),
                     )
                     .child(
                         div()
                             .id("btn-open-image")
                             .h(px(28.0))
-                            .px(px(9.0))
+                            .px(px(8.0))
                             .rounded(px(6.0))
                             .bg(t.card_bg)
                             .border_1()
@@ -1249,6 +1737,71 @@ impl MainView {
                             .text_color(t.text_primary)
                             .on_click(cx.listener(|this, _, _, cx| this.open_image_dialog(cx)))
                             .child(s.btn_open),
+                    )
+                    .child(
+                        div()
+                            .id("btn-toggle-quick")
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(if quick_on { t.accent_soft } else { t.card_bg })
+                            .border_1()
+                            .border_color(if quick_on { t.accent } else { t.border })
+                            .hover(|st| st.bg(t.card_hover).border_color(t.accent))
+                            .cursor(CursorStyle::PointingHand)
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(if quick_on {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if quick_on { t.accent } else { t.text_secondary })
+                            .when(show_tooltips, |el| {
+                                el.tooltip(move |_, cx| {
+                                    let text = quick_tooltip.clone();
+                                    cx.new(|_| HoverTooltip { text, theme: t }).into()
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_quick_mode(cx)))
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .rounded(px(999.0))
+                                    .bg(if quick_on { t.accent } else { t.text_muted }),
+                            )
+                            .child(s.btn_quick_mode),
+                    )
+                    .child(
+                        div()
+                            .id("btn-toggle-append")
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(if append_on { t.warning_bg } else { t.card_bg })
+                            .border_1()
+                            .border_color(if append_on { t.warning } else { t.border })
+                            .hover(|st| st.bg(t.card_hover).border_color(t.warning))
+                            .cursor(CursorStyle::PointingHand)
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(if append_on {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if append_on { t.warning } else { t.text_secondary })
+                            .when(show_tooltips, |el| {
+                                el.tooltip(move |_, cx| {
+                                    let text = append_tooltip.clone();
+                                    cx.new(|_| HoverTooltip { text, theme: t }).into()
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_append_mode(cx)))
+                            .child(s.btn_append_mode),
                     ),
             )
             .child(
@@ -1445,6 +1998,13 @@ impl MainView {
             && !self.available_langs.is_empty()
             && !ocr::has_japanese_language(&self.available_langs);
 
+        let has_preview = self.source_preview.read(cx).has_image();
+        let preview_open = has_preview && self.settings.show_source_preview;
+        let preview_box_count = self.source_preview.read(cx).box_count();
+        let show_tooltips = self.overlay == ActiveOverlay::None;
+        let preview_tooltip: SharedString = s.tooltip_preview_toggle.into();
+        let smart_chip = detect_smart_chip(&current_text, self.active_doc.as_ref());
+
         let modes = [
             ("mode-standard", FormatMode::Standard, s.mode_standard),
             ("mode-single", FormatMode::SingleLine, s.mode_single_line),
@@ -1458,59 +2018,116 @@ impl MainView {
             .p(px(12.0))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(
-                // Mode selector + stats + Copy button
+                // Mode selector + Preview toggle + stats + Copy button
                 div()
                     .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
-                            .p(px(2.0))
-                            .rounded(px(7.0))
-                            .bg(t.bar_bg)
-                            .border_1()
-                            .border_color(t.border)
-                            .children(modes.into_iter().map(|(id, mode, label)| {
-                                let active = self.settings.format_mode == mode;
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
                                 div()
-                                    .id(id)
-                                    .h(px(24.0))
-                                    .px(px(9.0))
-                                    .rounded(px(5.0))
-                                    .bg(if active { t.accent } else { gpui::rgba(0x00000000).into() })
-                                    .hover(|st| {
-                                        if active {
-                                            st.bg(t.accent_hover)
-                                        } else {
-                                            st.bg(t.card_hover)
-                                        }
-                                    })
-                                    .cursor(CursorStyle::PointingHand)
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.5))
-                                    .font_weight(if active {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .text_color(if active {
-                                        t.accent_text
-                                    } else {
-                                        t.text_secondary
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_format_mode(mode, cx);
-                                    }))
-                                    .child(label)
-                            })),
+                                    .gap(px(3.0))
+                                    .p(px(2.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.bar_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .children(modes.into_iter().map(|(id, mode, label)| {
+                                        let active = self.settings.format_mode == mode;
+                                        div()
+                                            .id(id)
+                                            .h(px(24.0))
+                                            .px(px(8.0))
+                                            .rounded(px(5.0))
+                                            .bg(if active {
+                                                t.accent
+                                            } else {
+                                                gpui::rgba(0x00000000).into()
+                                            })
+                                            .hover(|st| {
+                                                if active {
+                                                    st.bg(t.accent_hover)
+                                                } else {
+                                                    st.bg(t.card_hover)
+                                                }
+                                            })
+                                            .cursor(CursorStyle::PointingHand)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .font_weight(if active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(if active {
+                                                t.accent_text
+                                            } else {
+                                                t.text_secondary
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_format_mode(mode, cx);
+                                            }))
+                                            .child(label)
+                                    })),
+                            )
+                            .when(has_preview, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-toggle-preview")
+                                        .h(px(28.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(if preview_open {
+                                            t.accent_soft
+                                        } else {
+                                            t.card_bg
+                                        })
+                                        .border_1()
+                                        .border_color(if preview_open {
+                                            t.accent
+                                        } else {
+                                            t.border
+                                        })
+                                        .hover(|st| st.bg(t.card_hover).border_color(t.accent))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .font_weight(if preview_open {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(if preview_open {
+                                            t.accent
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .when(show_tooltips, |btn| {
+                                            btn.tooltip(move |_, cx| {
+                                                let text = preview_tooltip.clone();
+                                                cx.new(|_| HoverTooltip { text, theme: t }).into()
+                                            })
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_source_preview(cx);
+                                        }))
+                                        .child(s.btn_preview_toggle),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1566,6 +2183,72 @@ impl MainView {
                             ),
                     ),
             )
+            .when_some(smart_chip, |el, chip| {
+                // Single subtle smart action chip (URL opener or Table TSV quick-copy)
+                let chip_el = match chip {
+                    SmartActionChip::OpenUrl(url) => {
+                        let label = format!(
+                            "↗ {} · {}",
+                            s.smart_open_url,
+                            compact_url_label(&url, 34)
+                        );
+                        div()
+                            .id("smart-chip-url")
+                            .self_start()
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(999.0))
+                            .bg(t.accent_soft)
+                            .border_1()
+                            .border_color(t.accent)
+                            .hover(|st| st.bg(t.card_hover))
+                            .cursor(CursorStyle::PointingHand)
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.accent)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_smart_url(&url, cx);
+                            }))
+                            .child(label)
+                    }
+                    SmartActionChip::CopyTableTsv => div()
+                        .id("smart-chip-table")
+                        .self_start()
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .rounded(px(999.0))
+                        .bg(t.accent_soft)
+                        .border_1()
+                        .border_color(t.accent)
+                        .hover(|st| st.bg(t.card_hover))
+                        .cursor(CursorStyle::PointingHand)
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(t.accent)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_format_mode_internal(FormatMode::TableTsv, true, cx);
+                        }))
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded(px(2.0))
+                                .bg(t.accent),
+                        )
+                        .child(s.smart_table_tsv),
+                };
+                el.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .child(chip_el),
+                )
+            })
             .when(show_missing_ja, |el| {
                 el.child(
                     div()
@@ -1610,7 +2293,61 @@ impl MainView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.result_editor.clone()),
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .when(preview_open, |el| {
+                        el.child(
+                            div()
+                                .w(gpui::relative(0.44))
+                                .min_w(px(180.0))
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(t.text_secondary)
+                                                .flex_shrink_0()
+                                                .child(format!(
+                                                    "{} ({preview_box_count})",
+                                                    s.preview_header_title
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_muted)
+                                                .overflow_hidden()
+                                                .child(s.preview_header_hint),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .child(self.source_preview.clone()),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .child(self.result_editor.clone()),
+                    ),
             )
     }
 
@@ -1628,6 +2365,7 @@ impl MainView {
             .cloned()
             .collect();
         let total_count = self.history.entries.len();
+        let has_unpinned = self.history.entries.iter().any(|e| !e.pinned);
         let now = updater::current_epoch_secs();
         let header_title = format!("{} ({total_count})", s.history_title);
 
@@ -1655,7 +2393,7 @@ impl MainView {
                             .text_color(t.text_secondary)
                             .child(header_title),
                     )
-                    .when(total_count > 0, |el| {
+                    .when(has_unpinned, |el| {
                         el.child(
                             div()
                                 .id("btn-clear-history")
@@ -1698,15 +2436,26 @@ impl MainView {
                     })
                     .children(filtered.into_iter().map(|entry| {
                         let is_selected = self.active_history_id == Some(entry.id);
+                        let is_pinned = entry.pinned;
                         let id = entry.id;
                         let rel = format_relative_time(entry.timestamp_epoch, now, s.is_ja);
-                        let src_short = truncate_chars(&entry.source_label, 18);
-                        let preview = truncate_chars(&entry.text.replace(['\r', '\n', '\t'], " "), 64);
+                        let src_short = truncate_chars(&entry.source_label, 14);
+                        let preview = truncate_chars(&entry.text.replace(['\r', '\n', '\t'], " "), 48);
+                        let thumb_img = entry
+                            .thumb_file
+                            .as_deref()
+                            .and_then(|tf| self.thumb_cache.get(tf).cloned());
+                        let show_tooltips = self.overlay == ActiveOverlay::None;
+                        let pin_tooltip: SharedString = if is_pinned {
+                            s.tooltip_unpin_entry.into()
+                        } else {
+                            s.tooltip_pin_entry.into()
+                        };
 
                         div()
                             .id(("hist-card", id))
                             .w_full()
-                            .p(px(8.0))
+                            .p(px(7.0))
                             .rounded(px(7.0))
                             .bg(if is_selected {
                                 t.card_selected
@@ -1714,12 +2463,18 @@ impl MainView {
                                 t.card_bg
                             })
                             .border_1()
-                            .border_color(if is_selected { t.accent } else { t.border })
+                            .border_color(if is_selected {
+                                t.accent
+                            } else if is_pinned {
+                                t.warning
+                            } else {
+                                t.border
+                            })
                             .hover(|st| st.bg(t.card_hover).border_color(t.border_subtle))
                             .cursor(CursorStyle::PointingHand)
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(5.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_history_entry(id, cx);
                             }))
@@ -1727,33 +2482,66 @@ impl MainView {
                                 div()
                                     .w_full()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(4.0))
+                                    .items_start()
+                                    .gap(px(7.0))
+                                    .when_some(thumb_img, |el, render_img| {
+                                        el.child(
+                                            div()
+                                                .w(px(46.0))
+                                                .h(px(36.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(4.0))
+                                                .bg(t.bar_bg)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .overflow_hidden()
+                                                .child(
+                                                    img(render_img)
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(11.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(t.text_secondary)
-                                            .child(src_short),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(10.5))
-                                            .text_color(t.text_muted)
-                                            .child(rel),
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_size(px(10.5))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(t.text_secondary)
+                                                            .child(src_short),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(10.0))
+                                                            .text_color(t.text_muted)
+                                                            .child(rel),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .text_size(px(11.0))
+                                                    .line_height(px(15.0))
+                                                    .text_color(t.text_primary)
+                                                    .child(preview),
+                                            ),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_size(px(11.5))
-                                    .line_height(px(16.0))
-                                    .text_color(t.text_primary)
-                                    .child(preview),
                             )
                             .child(
                                 div()
@@ -1761,14 +2549,13 @@ impl MainView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .mt(px(2.0))
                                     .child(
                                         div()
                                             .text_size(px(10.0))
                                             .text_color(t.text_muted)
                                             .child(format!(
                                                 "{} · {}",
-                                                entry.ocr_language,
+                                                truncate_chars(&entry.ocr_language, 10),
                                                 mode_label(entry.mode, s)
                                             )),
                                     )
@@ -1776,8 +2563,41 @@ impl MainView {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(3.0))
                                             .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id(("hist-pin", id))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(if is_pinned {
+                                                        t.warning_bg
+                                                    } else {
+                                                        gpui::rgba(0x00000000).into()
+                                                    })
+                                                    .hover(|st| st.bg(t.warning_bg).text_color(t.warning))
+                                                    .text_size(px(11.0))
+                                                    .text_color(if is_pinned {
+                                                        t.warning
+                                                    } else {
+                                                        t.text_muted
+                                                    })
+                                                    .when(show_tooltips, |btn| {
+                                                        btn.tooltip(move |_, cx| {
+                                                            let text = pin_tooltip.clone();
+                                                            cx.new(|_| HoverTooltip { text, theme: t })
+                                                                .into()
+                                                        })
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_pin_history_entry(id, cx);
+                                                    }))
+                                                    .child(if is_pinned { "★" } else { "☆" }),
+                                            )
                                             .child(
                                                 div()
                                                     .id(("hist-copy", id))
@@ -2413,6 +3233,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let auto_copy = self.settings.auto_copy;
+        let quick_mode = self.settings.quick_mode;
         let close_to_tray = self.settings.close_to_tray;
         let auto_update = self.settings.auto_check_updates;
 
@@ -2496,7 +3317,7 @@ impl MainView {
             }))
             .child(
                 div()
-                    .w(px(420.0))
+                    .w(px(452.0))
                     .p(px(16.0))
                     .rounded(px(10.0))
                     .bg(t.panel_bg)
@@ -2543,6 +3364,15 @@ impl MainView {
                             this.settings.auto_copy = !this.settings.auto_copy;
                             this.persist_settings();
                             cx.notify();
+                        }),
+                    ))
+                    .child(toggle_row(
+                        "toggle-quick-mode-setting",
+                        s.setting_quick_mode,
+                        s.setting_quick_mode_desc,
+                        quick_mode,
+                        Box::new(|this, cx| {
+                            this.toggle_quick_mode(cx);
                         }),
                     ))
                     .child(toggle_row(
@@ -3003,9 +3833,9 @@ impl Render for MainView {
             .text_color(t.text_primary)
             .flex()
             .flex_col()
-            .on_action(cx.listener(|this, _: &TriggerSnip, _, cx| this.start_snip_ocr(cx)))
+            .on_action(cx.listener(|this, _: &TriggerSnip, _, cx| this.start_snip_ocr(false, cx)))
             .on_action(cx.listener(|this, _: &TriggerPasteOcr, _, cx| {
-                this.start_clipboard_ocr(cx);
+                this.start_clipboard_ocr(false, cx);
             }))
             .on_action(cx.listener(|this, _: &TriggerOpenImage, _, cx| {
                 this.open_image_dialog(cx);

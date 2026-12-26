@@ -30,6 +30,13 @@ pub struct CaptureRect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnipSelection {
+    pub rect: CaptureRect,
+    /// True if Shift was held at drag start or release (triggers Append Mode).
+    pub shift_held: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     StartSnip,
     OcrClipboard,
@@ -113,6 +120,101 @@ pub fn restore_and_focus_window(hwnd: Option<HwndHandle>) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn restore_and_focus_window(_hwnd: Option<HwndHandle>) {}
+
+#[cfg(target_os = "windows")]
+pub fn is_window_visible(hwnd: Option<HwndHandle>) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+    let Some(handle) = hwnd else {
+        return false;
+    };
+    unsafe { IsWindowVisible(HWND(handle.0 as *mut c_void)).as_bool() }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_window_visible(_hwnd: Option<HwndHandle>) -> bool {
+    true
+}
+
+/// Returns the primary monitor work area `(left, top, width, height)` in physical pixels
+/// (excluding the taskbar), suitable for positioning bottom-right floating toasts.
+#[cfg(target_os = "windows")]
+pub fn primary_work_area() -> (i32, i32, i32, i32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SystemParametersInfoW,
+    };
+
+    let mut rc = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut rc).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if ok && rc.right > rc.left && rc.bottom > rc.top {
+        (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+    } else {
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
+        (0, 0, w, h)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn primary_work_area() -> (i32, i32, i32, i32) {
+    (0, 0, 1920, 1040)
+}
+
+/// Positions a GPUI `WindowKind::PopUp` window at `(x, y, w, h)` in physical pixels as topmost
+/// without stealing focus (`SWP_NOACTIVATE`), matching `gpui-windows-dev` guidelines.
+#[cfg(target_os = "windows")]
+pub fn position_popup_topmost_noactivate(
+    hwnd: Option<HwndHandle>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::InvalidateRect;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+    };
+
+    let Some(handle) = hwnd else {
+        return;
+    };
+    let h_win = HWND(handle.0 as *mut c_void);
+    unsafe {
+        let _ = SetWindowPos(
+            h_win,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w.max(1),
+            h.max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = ShowWindow(h_win, SW_SHOWNOACTIVATE);
+        let _ = InvalidateRect(Some(h_win), None, false);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn position_popup_topmost_noactivate(
+    _hwnd: Option<HwndHandle>,
+    _x: i32,
+    _y: i32,
+    _w: i32,
+    _h: i32,
+) {
+}
 
 // ============================================================================
 // Snipping-Tool Style Full-Virtual-Desktop Overlay (32-bit ARGB UpdateLayeredWindow)
@@ -241,26 +343,38 @@ fn force_opaque_alpha_rect(pixels: &mut [u32], width: i32, height: i32, rect: Ar
 
 /// Launches the full-virtual-desktop ARGB snipping overlay on a dedicated Win32 UI thread.
 #[cfg(target_os = "windows")]
-pub fn pick_region_overlay(hint_text: String) -> Receiver<Option<CaptureRect>> {
+pub fn pick_region_overlay(
+    hint_text: String,
+    append_hint_text: String,
+    initial_append: bool,
+) -> Receiver<Option<SnipSelection>> {
     let (tx, rx) = async_channel::bounded(1);
     let _ = std::thread::Builder::new()
         .name("kiriocr-snip".into())
         .spawn(move || {
-            let res = run_snip_overlay_blocking(hint_text);
+            let res = run_snip_overlay_blocking(hint_text, append_hint_text, initial_append);
             let _ = tx.send_blocking(res);
         });
     rx
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn pick_region_overlay(_hint_text: String) -> Receiver<Option<CaptureRect>> {
+pub fn pick_region_overlay(
+    _hint_text: String,
+    _append_hint_text: String,
+    _initial_append: bool,
+) -> Receiver<Option<SnipSelection>> {
     let (tx, rx) = async_channel::bounded(1);
     let _ = tx.send_blocking(None);
     rx
 }
 
 #[cfg(target_os = "windows")]
-fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
+fn run_snip_overlay_blocking(
+    hint_text: String,
+    append_hint_text: String,
+    initial_append: bool,
+) -> Option<SnipSelection> {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Once;
     use windows::Win32::Foundation::{
@@ -275,8 +389,8 @@ fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        HOT_KEY_MODIFIERS, RegisterHotKey, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus,
-        UnregisterHotKey, VK_ESCAPE,
+        GetKeyState, HOT_KEY_MODIFIERS, RegisterHotKey, ReleaseCapture, SetActiveWindow,
+        SetCapture, SetFocus, UnregisterHotKey, VK_ESCAPE, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -286,15 +400,16 @@ fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
         SM_YVIRTUALSCREEN, SW_SHOW, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
         UpdateLayeredWindow, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-        WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-        WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-        WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
     const LABEL_BG_COLORREF: u32 = 0x0022_1916;
     const LABEL_FG_COLORREF: u32 = 0x00F9_F5F1;
     const HK_CANCEL_ESC: i32 = 1;
+    const MK_SHIFT_BIT: usize = 0x0004;
 
     struct OverlaySurface {
         mem_dc: HDC,
@@ -373,13 +488,17 @@ fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
         vw: i32,
         vh: i32,
         hint_text: String,
+        append_hint_text: String,
+        initial_append: bool,
+        shift_held: bool,
+        drag_shift_held: bool,
         dragging: bool,
         right_cancel_pending: bool,
         start_x: i32,
         start_y: i32,
         curr_x: i32,
         curr_y: i32,
-        result: Option<CaptureRect>,
+        result: Option<SnipSelection>,
         cursor: HCURSOR,
         surface: OverlaySurface,
     }
@@ -497,8 +616,12 @@ fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
                 }
             }
 
-            let hint = self.hint_text.clone();
-            let hint_w = ((hint.chars().count() as i32) * 11 + 32).clamp(360, 560);
+            let hint = if self.initial_append || self.shift_held || self.drag_shift_held {
+                self.append_hint_text.clone()
+            } else {
+                self.hint_text.clone()
+            };
+            let hint_w = ((hint.chars().count() as i32) * 11 + 36).clamp(380, 620);
             let hint_h = 30;
             let primary_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(640);
             let primary_cx = (-self.vx).max(0) + primary_w / 2;
@@ -626,6 +749,20 @@ fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
                         let _ = ReleaseCapture();
                         let _ = DestroyWindow(hwnd);
                     }
+                } else if wparam.0 as u16 == VK_SHIFT.0 && !state.shift_held {
+                    state.shift_held = true;
+                    unsafe {
+                        state.render_and_present(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_KEYUP => {
+                if wparam.0 as u16 == VK_SHIFT.0 && state.shift_held {
+                    state.shift_held = false;
+                    unsafe {
+                        state.render_and_present(hwnd);
+                    }
                 }
                 LRESULT(0)
             }
@@ -664,6 +801,10 @@ fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
             WM_LBUTTONDOWN => {
                 let x = loword_i32(lparam);
                 let y = hiword_i32(lparam);
+                let shift_now = (wparam.0 & MK_SHIFT_BIT) != 0
+                    || unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+                state.shift_held = shift_now;
+                state.drag_shift_held = shift_now;
                 state.right_cancel_pending = false;
                 state.dragging = true;
                 state.start_x = x;
@@ -679,6 +820,12 @@ fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
             }
             WM_MOUSEMOVE => {
                 if state.dragging {
+                    let shift_now = (wparam.0 & MK_SHIFT_BIT) != 0
+                        || unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+                    state.shift_held = shift_now;
+                    if shift_now {
+                        state.drag_shift_held = true;
+                    }
                     state.curr_x = loword_i32(lparam);
                     state.curr_y = hiword_i32(lparam);
                     unsafe {
@@ -691,23 +838,30 @@ fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
                 if !state.dragging {
                     return LRESULT(0);
                 }
+                let shift_now = (wparam.0 & MK_SHIFT_BIT) != 0
+                    || unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+                let shift_held = state.drag_shift_held || shift_now;
                 state.curr_x = loword_i32(lparam);
                 state.curr_y = hiword_i32(lparam);
 
                 // Snapshot BEFORE ReleaseCapture(), which synchronously fires WM_CAPTURECHANGED.
                 let drag_rect = state.active_drag_rect();
                 state.dragging = false;
+                state.drag_shift_held = false;
 
                 unsafe {
                     let _ = ReleaseCapture();
                 }
 
                 if let Some((x1, y1, x2, y2)) = drag_rect {
-                    state.result = Some(CaptureRect {
-                        x: state.vx + x1,
-                        y: state.vy + y1,
-                        width: (x2 - x1).max(8) as u32,
-                        height: (y2 - y1).max(8) as u32,
+                    state.result = Some(SnipSelection {
+                        rect: CaptureRect {
+                            x: state.vx + x1,
+                            y: state.vy + y1,
+                            width: (x2 - x1).max(8) as u32,
+                            height: (y2 - y1).max(8) as u32,
+                        },
+                        shift_held,
                     });
                 }
 
@@ -755,6 +909,10 @@ fn run_snip_overlay_blocking(hint_text: String) -> Option<CaptureRect> {
         vw,
         vh,
         hint_text,
+        append_hint_text,
+        initial_append,
+        shift_held: false,
+        drag_shift_held: false,
         dragging: false,
         right_cancel_pending: false,
         start_x: 0,

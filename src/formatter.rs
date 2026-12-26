@@ -48,6 +48,12 @@ pub struct OcrLineBox {
 pub struct OcrDocument {
     pub language: String,
     pub lines: Vec<OcrLineBox>,
+    /// Original image width in pixels (0 if unknown / legacy history entry).
+    #[serde(default)]
+    pub image_width: u32,
+    /// Original image height in pixels (0 if unknown / legacy history entry).
+    #[serde(default)]
+    pub image_height: u32,
 }
 
 impl OcrDocument {
@@ -137,7 +143,7 @@ pub fn format_document(doc: &OcrDocument, mode: FormatMode) -> String {
     }
 }
 
-fn clean_lines(doc: &OcrDocument) -> Vec<String> {
+pub fn clean_lines(doc: &OcrDocument) -> Vec<String> {
     let mut out = Vec::with_capacity(doc.lines.len());
     for line in &doc.lines {
         let formatted = if !line.words.is_empty() {
@@ -213,9 +219,31 @@ fn sanitize_tsv_cell(text: &str) -> String {
     text.replace(['\t', '\r', '\n'], " ").trim().to_string()
 }
 
-/// Reconstructs a tab-separated table (TSV) suitable for direct pasting into Excel / Sheets
-/// by clustering `OcrWordBox` items into rows along Y and aligning merged cells into columns along X.
-pub fn format_table_tsv(doc: &OcrDocument) -> String {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TableLayoutInfo {
+    pub row_count: usize,
+    pub col_count: usize,
+    pub multi_cell_rows: usize,
+    pub aligned_cols: usize,
+}
+
+impl TableLayoutInfo {
+    /// Returns true when the document has a genuine multi-row x multi-column aligned table layout.
+    pub fn is_table(&self) -> bool {
+        self.row_count >= 2
+            && self.col_count >= 2
+            && self.multi_cell_rows >= 2
+            && self.aligned_cols >= 2
+    }
+}
+
+struct ClusteredTable {
+    cell_rows: Vec<Vec<CellSpan>>,
+    columns: Vec<ColumnBucket>,
+    col_pad: f32,
+}
+
+fn cluster_table(doc: &OcrDocument) -> Option<ClusteredTable> {
     let mut words: Vec<&OcrWordBox> = doc
         .lines
         .iter()
@@ -224,7 +252,7 @@ pub fn format_table_tsv(doc: &OcrDocument) -> String {
         .collect();
 
     if words.is_empty() {
-        return format_standard(doc);
+        return None;
     }
 
     let mut heights: Vec<f32> = words
@@ -343,7 +371,7 @@ pub fn format_table_tsv(doc: &OcrDocument) -> String {
     }
 
     if cell_rows.is_empty() {
-        return format_standard(doc);
+        return None;
     }
 
     // 3. Build column X-buckets starting from rows with the most cells so wide spanning
@@ -394,52 +422,118 @@ pub fn format_table_tsv(doc: &OcrDocument) -> String {
     // Sort columns left-to-right.
     columns.sort_by(|a, b| a.x_min.total_cmp(&b.x_min).then_with(|| a.center().total_cmp(&b.center())));
 
+    Some(ClusteredTable {
+        cell_rows,
+        columns,
+        col_pad,
+    })
+}
+
+fn assign_cell_to_column(
+    cell: &CellSpan,
+    columns: &[ColumnBucket],
+    col_pad: f32,
+    next_min_col: usize,
+) -> usize {
     let col_count = columns.len().max(1);
+    let cell_cx = (cell.x_min + cell.x_max) * 0.5;
+    let overlapping: Vec<(usize, f32)> = columns
+        .iter()
+        .enumerate()
+        .skip(next_min_col)
+        .filter_map(|(ci, col)| {
+            let ov = col.overlap(cell.x_min, cell.x_max, col_pad);
+            (ov > 0.0).then_some((ci, ov))
+        })
+        .collect();
+
+    if overlapping.len() >= 2
+        && overlapping.iter().all(|&(ci, ov)| {
+            let col_w = (columns[ci].x_max - columns[ci].x_min).max(1.0);
+            ov >= col_w * 0.5
+        })
+    {
+        overlapping[0].0
+    } else if let Some(&(ci, _)) = overlapping
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+    {
+        ci
+    } else {
+        columns
+            .iter()
+            .enumerate()
+            .skip(next_min_col)
+            .min_by(|(_, a), (_, b)| {
+                (a.center() - cell_cx)
+                    .abs()
+                    .total_cmp(&(b.center() - cell_cx).abs())
+            })
+            .map(|(ci, _)| ci)
+            .unwrap_or(col_count - 1)
+    }
+}
+
+/// Analyzes whether an `OcrDocument` forms a multi-row × multi-column aligned table structure.
+pub fn analyze_table_layout(doc: &OcrDocument) -> TableLayoutInfo {
+    let Some(clustered) = cluster_table(doc) else {
+        return TableLayoutInfo::default();
+    };
+    let col_count = clustered.columns.len();
+    if col_count == 0 {
+        return TableLayoutInfo::default();
+    }
+
+    let mut col_row_hits = vec![0usize; col_count];
+    let mut multi_cell_rows = 0usize;
+
+    for cells in &clustered.cell_rows {
+        if cells.len() >= 2 {
+            multi_cell_rows += 1;
+        }
+        let mut row_seen = vec![false; col_count];
+        let mut next_min_col = 0usize;
+        for cell in cells {
+            let ci = assign_cell_to_column(cell, &clustered.columns, clustered.col_pad, next_min_col);
+            if !row_seen[ci] {
+                row_seen[ci] = true;
+                col_row_hits[ci] += 1;
+            }
+            next_min_col = (ci + 1).min(col_count - 1);
+        }
+    }
+
+    let aligned_cols = col_row_hits.into_iter().filter(|&n| n >= 2).count();
+    TableLayoutInfo {
+        row_count: clustered.cell_rows.len(),
+        col_count,
+        multi_cell_rows,
+        aligned_cols,
+    }
+}
+
+/// Returns true when the document looks like a structured table (multiple aligned rows and columns).
+pub fn detect_table_structure(doc: &OcrDocument) -> bool {
+    analyze_table_layout(doc).is_table()
+}
+
+/// Reconstructs a tab-separated table (TSV) suitable for direct pasting into Excel / Sheets
+/// by clustering `OcrWordBox` items into rows along Y and aligning merged cells into columns along X.
+pub fn format_table_tsv(doc: &OcrDocument) -> String {
+    let Some(clustered) = cluster_table(doc) else {
+        return format_standard(doc);
+    };
+    let col_count = clustered.columns.len().max(1);
 
     // 4. Place each row's cells into aligned TSV slots.
-    let mut output_lines: Vec<String> = Vec::with_capacity(cell_rows.len());
-    for cells in &cell_rows {
+    let mut output_lines: Vec<String> = Vec::with_capacity(clustered.cell_rows.len());
+    for cells in &clustered.cell_rows {
         let mut slots: Vec<String> = vec![String::new(); col_count];
         let mut next_min_col = 0usize;
 
         for cell in cells {
-            let cell_cx = (cell.x_min + cell.x_max) * 0.5;
-            let overlapping: Vec<(usize, f32)> = columns
-                .iter()
-                .enumerate()
-                .skip(next_min_col)
-                .filter_map(|(ci, col)| {
-                    let ov = col.overlap(cell.x_min, cell.x_max, col_pad);
-                    (ov > 0.0).then_some((ci, ov))
-                })
-                .collect();
-
-            // If a cell spans multiple columns substantially (e.g. table title), anchor it
-            // to the leftmost spanned column; otherwise choose the column with the largest overlap.
-            let target_col = if overlapping.len() >= 2
-                && overlapping.iter().all(|&(ci, ov)| {
-                    let col_w = (columns[ci].x_max - columns[ci].x_min).max(1.0);
-                    ov >= col_w * 0.5
-                }) {
-                overlapping[0].0
-            } else if let Some(&(ci, _)) = overlapping
-                .iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-            {
-                ci
-            } else {
-                columns
-                    .iter()
-                    .enumerate()
-                    .skip(next_min_col)
-                    .min_by(|(_, a), (_, b)| {
-                        (a.center() - cell_cx)
-                            .abs()
-                            .total_cmp(&(b.center() - cell_cx).abs())
-                    })
-                    .map(|(ci, _)| ci)
-                    .unwrap_or(col_count - 1)
-            };
+            let target_col =
+                assign_cell_to_column(cell, &clustered.columns, clustered.col_pad, next_min_col);
 
             if slots[target_col].is_empty() {
                 slots[target_col] = cell.text.clone();
@@ -525,6 +619,7 @@ mod tests {
                     ],
                 },
             ],
+            ..Default::default()
         };
 
         assert_eq!(
@@ -547,6 +642,7 @@ mod tests {
                     words: vec![],
                 },
             ],
+            ..Default::default()
         };
         assert_eq!(
             format_document(&doc_jp, FormatMode::SingleLine),
@@ -565,6 +661,7 @@ mod tests {
                     words: vec![],
                 },
             ],
+            ..Default::default()
         };
         assert_eq!(
             format_document(&doc_en, FormatMode::SingleLine),
@@ -607,6 +704,7 @@ mod tests {
                     ],
                 },
             ],
+            ..Default::default()
         };
 
         let tsv = format_document(&doc, FormatMode::TableTsv);
@@ -644,6 +742,7 @@ mod tests {
                     ],
                 },
             ],
+            ..Default::default()
         };
         assert_eq!(format_document(&doc, FormatMode::TableTsv), "項目\t値\n\t999");
     }
