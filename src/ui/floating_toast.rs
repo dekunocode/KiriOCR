@@ -293,6 +293,13 @@ impl Render for FloatingToastView {
                                 FormatMode::TableTsv,
                                 t,
                                 cx,
+                            ))
+                            .child(self.render_mode_btn(
+                                "toast-btn-md",
+                                s.toast_btn_markdown,
+                                FormatMode::Markdown,
+                                t,
+                                cx,
                             )),
                     )
                     .child(

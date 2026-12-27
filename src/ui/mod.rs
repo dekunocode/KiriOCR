@@ -1,3 +1,4 @@
+pub mod command_palette;
 pub mod floating_toast;
 pub mod i18n;
 pub mod main_view;

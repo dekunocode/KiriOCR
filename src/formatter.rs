@@ -1,6 +1,6 @@
 //! Pure-Rust OCR text formatting engine:
 //! - Japanese unwanted space removal (between CJK characters & JP punctuation while preserving English spaces)
-//! - Three output modes: Standard (preserve lines), SingleLine (smart join), TableTsv (coordinate-based Excel TSV)
+//! - Five non-destructive output modes: Standard, SingleLine, TableTsv (Excel), Markdown (GFM), CodeSerial (PCB/Serial filter)
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,10 @@ pub enum FormatMode {
     SingleLine,
     #[serde(rename = "table_tsv")]
     TableTsv,
+    #[serde(rename = "markdown")]
+    Markdown,
+    #[serde(rename = "code_serial")]
+    CodeSerial,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,7 +144,33 @@ pub fn format_document(doc: &OcrDocument, mode: FormatMode) -> String {
         FormatMode::Standard => format_standard(doc),
         FormatMode::SingleLine => format_single_line(doc),
         FormatMode::TableTsv => format_table_tsv(doc),
+        FormatMode::Markdown => format_markdown(doc),
+        FormatMode::CodeSerial => format_code_serial(doc),
     }
+}
+
+/// Formats one or more OCR document segments (e.g. continuous append captures) in the given mode.
+/// In `Markdown` mode, segments are separated by a blank line (`\n\n`) so consecutive GFM tables
+/// or prose blocks render cleanly when pasted into Markdown documents.
+pub fn format_documents(segments: &[OcrDocument], mode: FormatMode) -> String {
+    let sep = if mode == FormatMode::Markdown {
+        "\n\n"
+    } else {
+        "\n"
+    };
+    let mut out = String::new();
+    for seg in segments {
+        let part = format_document(seg, mode);
+        let trimmed = part.trim_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(sep);
+        }
+        out.push_str(trimmed);
+    }
+    out
 }
 
 pub fn clean_lines(doc: &OcrDocument) -> Vec<String> {
@@ -479,6 +509,10 @@ pub fn analyze_table_layout(doc: &OcrDocument) -> TableLayoutInfo {
     let Some(clustered) = cluster_table(doc) else {
         return TableLayoutInfo::default();
     };
+    analyze_clustered_table(&clustered)
+}
+
+fn analyze_clustered_table(clustered: &ClusteredTable) -> TableLayoutInfo {
     let col_count = clustered.columns.len();
     if col_count == 0 {
         return TableLayoutInfo::default();
@@ -494,7 +528,8 @@ pub fn analyze_table_layout(doc: &OcrDocument) -> TableLayoutInfo {
         let mut row_seen = vec![false; col_count];
         let mut next_min_col = 0usize;
         for cell in cells {
-            let ci = assign_cell_to_column(cell, &clustered.columns, clustered.col_pad, next_min_col);
+            let ci =
+                assign_cell_to_column(cell, &clustered.columns, clustered.col_pad, next_min_col);
             if !row_seen[ci] {
                 row_seen[ci] = true;
                 col_row_hits[ci] += 1;
@@ -554,6 +589,542 @@ pub fn format_table_tsv(doc: &OcrDocument) -> String {
     }
 
     output_lines.join("\n")
+}
+
+fn sanitize_markdown_cell(text: &str) -> String {
+    text.replace(['\t', '\r', '\n'], " ")
+        .trim()
+        .replace('|', r"\|")
+}
+
+fn normalize_markdown_line(line: &str) -> String {
+    let trimmed = line.trim();
+    for marker in ['・', '•', '●', '▪', '◦', '■'] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            let body = rest.trim_start();
+            if !body.is_empty() {
+                return format!("- {body}");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn build_table_grid(clustered: &ClusteredTable) -> Vec<Vec<String>> {
+    let col_count = clustered.columns.len().max(1);
+    let mut grid: Vec<Vec<String>> = Vec::with_capacity(clustered.cell_rows.len());
+
+    for cells in &clustered.cell_rows {
+        let mut slots: Vec<String> = vec![String::new(); col_count];
+        let mut next_min_col = 0usize;
+
+        for cell in cells {
+            let target_col =
+                assign_cell_to_column(cell, &clustered.columns, clustered.col_pad, next_min_col);
+            if slots[target_col].is_empty() {
+                slots[target_col] = cell.text.clone();
+            } else {
+                if should_insert_space(&slots[target_col], &cell.text) {
+                    slots[target_col].push(' ');
+                }
+                slots[target_col].push_str(&cell.text);
+            }
+            next_min_col = (target_col + 1).min(col_count - 1);
+        }
+        grid.push(slots);
+    }
+    grid
+}
+
+/// Formats an `OcrDocument` as GitHub Flavored Markdown (GFM):
+/// - Detected multi-row × multi-column tables are emitted as GFM tables (`| A | B |`)
+/// - Optional leading/trailing single-cell captions around a table are kept as clean paragraphs
+/// - Non-table text is cleaned and common OCR bullet markers are normalized to `- `
+pub fn format_markdown(doc: &OcrDocument) -> String {
+    if doc.is_empty() {
+        return String::new();
+    }
+
+    if let Some(clustered) = cluster_table(doc) {
+        let layout = analyze_clustered_table(&clustered);
+        if layout.is_table() {
+            let grid = build_table_grid(&clustered);
+            let first_multi = grid
+                .iter()
+                .position(|r| r.iter().filter(|c| !c.trim().is_empty()).count() >= 2);
+            let last_multi = grid
+                .iter()
+                .rposition(|r| r.iter().filter(|c| !c.trim().is_empty()).count() >= 2);
+
+            if let (Some(start), Some(end)) = (first_multi, last_multi)
+                && end > start
+            {
+                let mut sections: Vec<String> = Vec::new();
+
+                let leading: Vec<String> = grid[..start]
+                    .iter()
+                    .map(|row| {
+                        let joined = join_tokens(
+                            row.iter().map(String::as_str).filter(|c| !c.trim().is_empty()),
+                        );
+                        normalize_markdown_line(&joined)
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if !leading.is_empty() {
+                    sections.push(leading.join("\n"));
+                }
+
+                let table_rows = &grid[start..=end];
+                let col_count = table_rows.first().map_or(0, Vec::len);
+                let active_cols: Vec<usize> = (0..col_count)
+                    .filter(|&ci| table_rows.iter().any(|r| !r[ci].trim().is_empty()))
+                    .collect();
+
+                if active_cols.len() >= 2 {
+                    let mut md_lines: Vec<String> = Vec::with_capacity(table_rows.len() + 1);
+                    for (idx, row) in table_rows.iter().enumerate() {
+                        let cells: Vec<String> = active_cols
+                            .iter()
+                            .map(|&ci| sanitize_markdown_cell(&row[ci]))
+                            .collect();
+                        md_lines.push(format!("| {} |", cells.join(" | ")));
+                        if idx == 0 {
+                            let sep: Vec<&str> = vec!["---"; active_cols.len()];
+                            md_lines.push(format!("| {} |", sep.join(" | ")));
+                        }
+                    }
+                    sections.push(md_lines.join("\n"));
+                }
+
+                let trailing: Vec<String> = grid[(end + 1)..]
+                    .iter()
+                    .map(|row| {
+                        let joined = join_tokens(
+                            row.iter().map(String::as_str).filter(|c| !c.trim().is_empty()),
+                        );
+                        normalize_markdown_line(&joined)
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if !trailing.is_empty() {
+                    sections.push(trailing.join("\n"));
+                }
+
+                if !sections.is_empty() {
+                    return sections.join("\n\n");
+                }
+            }
+        }
+    }
+
+    clean_lines(doc)
+        .into_iter()
+        .map(|l| normalize_markdown_line(&l))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Fallback Markdown formatter when only plain/TSV text is available (no `OcrDocument`).
+pub fn format_markdown_from_text(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let tab_lines = lines.iter().filter(|l| l.contains('\t')).count();
+    if tab_lines >= 2 {
+        let rows: Vec<Vec<String>> = lines
+            .iter()
+            .map(|l| l.split('\t').map(sanitize_markdown_cell).collect())
+            .collect();
+        let max_cols = rows.iter().map(Vec::len).max().unwrap_or(1);
+        if max_cols >= 2 {
+            let mut md = Vec::with_capacity(rows.len() + 1);
+            for (idx, mut row) in rows.into_iter().enumerate() {
+                row.resize(max_cols, String::new());
+                md.push(format!("| {} |", row.join(" | ")));
+                if idx == 0 {
+                    md.push(format!("| {} |", vec!["---"; max_cols].join(" | ")));
+                }
+            }
+            return md.join("\n");
+        }
+    }
+    lines
+        .into_iter()
+        .map(|l| normalize_markdown_line(&clean_japanese_spaces(l)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Formats an `OcrDocument` using the Code / Serial OCR confusion-reduction filter
+/// (fullwidth ASCII normalization, separator space cleanup, and safe context-dependent
+/// `O/0`, `I/l/|/1`, `S/5`, `B/8` correction that leaves normal English words intact).
+pub fn format_code_serial(doc: &OcrDocument) -> String {
+    filter_code_serial_text(&format_standard(doc))
+}
+
+/// Applies the Code / Serial confusion-reduction filter to arbitrary multi-line text.
+pub fn filter_code_serial_text(input: &str) -> String {
+    if input.trim().is_empty() {
+        return String::new();
+    }
+    input
+        .lines()
+        .map(filter_code_serial_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn normalize_fullwidth_line(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '\u{3000}' => out.push(' '),
+            '\u{FF01}'..='\u{FF5E}' => {
+                if let Some(ascii) = char::from_u32((c as u32) - 0xFEE0) {
+                    out.push(ascii);
+                } else {
+                    out.push(c);
+                }
+            }
+            // Unicode dashes / minus lookalikes -> ASCII hyphen-minus
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
+            | '\u{2212}' => out.push('-'),
+            // Katakana prolonged sound mark: convert to '-' only when surrounded by ASCII code chars
+            'ー' => {
+                let left_ascii = chars[..i]
+                    .iter()
+                    .rev()
+                    .find(|ch| !ch.is_whitespace())
+                    .is_some_and(|ch| {
+                        ch.is_ascii_alphanumeric()
+                            || matches!(*ch, '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}')
+                    });
+                let right_ascii = chars[(i + 1)..]
+                    .iter()
+                    .find(|ch| !ch.is_whitespace())
+                    .is_some_and(|ch| {
+                        ch.is_ascii_alphanumeric()
+                            || matches!(*ch, '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}')
+                    });
+                if left_ascii && right_ascii {
+                    out.push('-');
+                } else {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_pcb_single_prefix(c: char) -> bool {
+    matches!(
+        c,
+        'R' | 'C' | 'L' | 'U' | 'Q' | 'D' | 'J' | 'P' | 'F' | 'K' | 'T' | 'Y' | 'X'
+    )
+}
+
+fn collapse_code_spaces(line: &str) -> String {
+    let cleaned = clean_japanese_spaces(line);
+    let chars: Vec<char> = cleaned.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(cleaned.len());
+
+    let mut i = 0;
+    while i < len {
+        if chars[i] == ' ' {
+            let prev = out.chars().next_back();
+            let next = chars.get(i + 1).copied();
+            let prev2 = {
+                let mut it = out.chars().rev();
+                let _ = it.next();
+                it.next()
+            };
+
+            let drop_space = match (prev, next) {
+                // `SN - 2026` / `A _ B` / `A / B` around code separators
+                (Some(p), Some(n))
+                    if matches!(p, '-' | '_' | '/' | ':') && n.is_ascii_alphanumeric() =>
+                {
+                    // Keep space after `:` when followed by a normal word or CJK; drop only when
+                    // `:` is between ASCII alphanumerics (e.g. MAC `AA : BB`).
+                    if p == ':' {
+                        prev2.is_some_and(|c| c.is_ascii_alphanumeric())
+                            && chars
+                                .get(i + 2)
+                                .is_some_and(|c| c.is_ascii_alphanumeric())
+                    } else {
+                        prev2.is_some_and(|c| c.is_ascii_alphanumeric())
+                    }
+                }
+                (Some(p), Some(n))
+                    if p.is_ascii_alphanumeric() && matches!(n, '-' | '_' | '/') =>
+                {
+                    chars
+                        .get(i + 2)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                }
+                // `3 . 3` / `100 , 000`
+                (Some(p), Some(n)) if p.is_ascii_digit() && matches!(n, '.' | ',') => {
+                    chars
+                        .get(i + 2)
+                        .is_some_and(|c| c.is_ascii_digit() || *c == ' ')
+                }
+                (Some(p), Some(n)) if matches!(p, '.' | ',') && n.is_ascii_digit() => {
+                    prev2.is_some_and(|c| c.is_ascii_digit())
+                }
+                // `0x 1A0F` / `Ox 1A0F`
+                (Some(p), Some(n))
+                    if matches!(p, 'x' | 'X')
+                        && matches!(prev2, Some('0' | 'O' | 'o'))
+                        && (n.is_ascii_hexdigit() || matches!(n, 'O' | 'o' | 'I' | 'l' | '|')) =>
+                {
+                    true
+                }
+                // Single-letter PCB designator + space + digit (`R 102` -> `R102`, `C 04` -> `C04`)
+                (Some(p), Some(n))
+                    if is_pcb_single_prefix(p)
+                        && n.is_ascii_digit()
+                        && prev2.is_none_or(|c| !c.is_ascii_alphanumeric()) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+
+            if !drop_space {
+                out.push(' ');
+            }
+        } else {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+
+    out
+}
+
+fn is_hex_body_char(c: char) -> bool {
+    c.is_ascii_hexdigit() || matches!(c, 'O' | 'o' | 'Ø' | 'ø' | 'I' | 'l' | '|' | '_')
+}
+
+fn is_code_run_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | ',' | '|' | 'Ø' | 'ø')
+}
+
+fn is_numeric_confusable(c: char) -> bool {
+    matches!(c, 'O' | 'o' | 'Ø' | 'ø' | 'I' | 'l' | '|' | 'S' | 'B')
+}
+
+fn has_digit_after_run(chars: &[char], idx: usize, pred: fn(char) -> bool) -> bool {
+    let mut j = idx + 1;
+    while j < chars.len() && pred(chars[j]) {
+        j += 1;
+    }
+    j < chars.len() && chars[j].is_ascii_digit()
+}
+
+fn count_leading_digits(slice: &[char]) -> usize {
+    slice.iter().take_while(|c| c.is_ascii_digit()).count()
+}
+
+fn fix_alnum_segment(seg: &str, in_numeric_dotted_run: bool) -> String {
+    let mut chars: Vec<char> = seg.chars().collect();
+    let len = chars.len();
+    if len == 0 {
+        return String::new();
+    }
+
+    // Special case: single-char confusable inside an otherwise numeric dot-separated run (e.g. `192.168.O.l`, `v1.O`)
+    if in_numeric_dotted_run && len == 1 {
+        return match chars[0] {
+            'O' | 'o' | 'Ø' | 'ø' => "0".to_string(),
+            'I' | 'l' | '|' => "1".to_string(),
+            _ => seg.to_string(),
+        };
+    }
+
+    // Hex literal (`0x...`, `0X...`, `Ox...`, `ox...`, `Øx...`)
+    if len >= 4
+        && matches!(chars[0], '0' | 'O' | 'o' | 'Ø' | 'ø')
+        && matches!(chars[1], 'x' | 'X')
+        && chars[2..].iter().all(|&c| is_hex_body_char(c))
+    {
+        if matches!(chars[0], 'O' | 'o' | 'Ø' | 'ø') {
+            chars[0] = '0';
+        }
+        for c in &mut chars[2..] {
+            match *c {
+                'O' | 'o' | 'Ø' | 'ø' => *c = '0',
+                'I' | 'l' | '|' => *c = '1',
+                _ => {}
+            }
+        }
+        return chars.into_iter().collect();
+    }
+
+    let digit_count = chars.iter().filter(|c| c.is_ascii_digit()).count();
+    let has_pipe = chars.contains(&'|');
+
+    // Pure alphabetic English words (zero digits, zero '|') are NEVER altered.
+    if digit_count == 0 && !has_pipe {
+        return seg.to_string();
+    }
+
+    // First convert unambiguous slashed-zero OCR artifacts (`Ø`/`ø`) inside any digit-bearing token
+    // (e.g. Consolas `R102` -> `RIØ2`, `C04` -> `CØ4`, `20` -> `2Ø`, `AIØ8` -> `A108`).
+    for c in &mut chars {
+        if matches!(*c, 'Ø' | 'ø') {
+            *c = '0';
+        }
+    }
+    let digit_count = chars.iter().filter(|c| c.is_ascii_digit()).count();
+
+    let all_digit_or_confusable = chars
+        .iter()
+        .all(|&c| c.is_ascii_digit() || is_numeric_confusable(c));
+
+    // Pure-numeric candidate (e.g. `2O26`, `O4l8`, `10O`, `l234`, `12S4`, `8B0`, `I024`).
+    // Reject tokens starting with 2+ consecutive letters (e.g. `ISO9001`, `BIOS12`, `IO123`, `OS10`).
+    let starts_like_number = chars[0].is_ascii_digit()
+        || (len >= 2
+            && chars[1].is_ascii_digit()
+            && (matches!(chars[0], 'O' | 'o' | 'l' | '|')
+                || (chars[0] == 'I'
+                    && len >= 3
+                    && chars[1..].iter().filter(|c| c.is_ascii_digit()).count() >= 2)));
+
+    if all_digit_or_confusable && digit_count >= 1 && starts_like_number {
+        let allow_sb = len >= 3 && digit_count >= 2 && digit_count * 2 >= len;
+        for i in 0..len {
+            let prev_is_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_is_digit = i + 1 < len && chars[i + 1].is_ascii_digit();
+            match chars[i] {
+                'O' | 'o' => chars[i] = '0',
+                'I' | 'l' | '|' => chars[i] = '1',
+                'S' if allow_sb && (prev_is_digit || (i > 0 && next_is_digit)) => {
+                    chars[i] = '5';
+                }
+                'B' if allow_sb && (prev_is_digit || (i > 0 && next_is_digit)) => {
+                    chars[i] = '8';
+                }
+                _ => {}
+            }
+        }
+        return chars.into_iter().collect();
+    }
+
+    // Mixed alphanumeric code / PCB silkscreen (e.g. `R1O2`, `Ul2`, `U|2`, `STM32F4O1`, `RO102`)
+    // Normal words & technical acronyms like `ISO9001`, `GPIO12`, `I2C`, `CO2`, `H2O` stay intact.
+    for i in 0..len {
+        let prev_is_digit = i > 0 && chars[i - 1].is_ascii_digit();
+        let next_is_digit = i + 1 < len && chars[i + 1].is_ascii_digit();
+
+        match chars[i] {
+            'l' | '|' => {
+                if prev_is_digit || next_is_digit {
+                    chars[i] = '1';
+                }
+            }
+            'O' | 'o' => {
+                let after_digit = prev_is_digit
+                    && (next_is_digit
+                        || digit_count >= 2
+                        || has_digit_after_run(&chars, i, |c| matches!(c, 'O' | 'o')));
+                let pcb_prefix_zero = i == 1
+                    && is_pcb_single_prefix(chars[0])
+                    && count_leading_digits(&chars[2..]) >= 2;
+                if after_digit || pcb_prefix_zero {
+                    chars[i] = '0';
+                }
+            }
+            'I' => {
+                let after_digit = prev_is_digit && (next_is_digit || digit_count >= 2);
+                let pcb_prefix_one = i == 1
+                    && is_pcb_single_prefix(chars[0])
+                    && count_leading_digits(&chars[2..]) >= 2;
+                if after_digit || pcb_prefix_one {
+                    chars[i] = '1';
+                }
+            }
+            _ => {}
+        }
+    }
+
+    chars.into_iter().collect()
+}
+
+fn fix_code_run(run: &str) -> String {
+    // Preserve URLs intact.
+    let lower = run.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return run.to_string();
+    }
+
+    // Check if run is a dotted numeric sequence like `192.168.O.l` or `v1.O`.
+    let dot_parts: Vec<&str> = run.split('.').collect();
+    let numeric_dot_parts = dot_parts
+        .iter()
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        .count();
+    let in_numeric_dotted_run = dot_parts.len() >= 2 && numeric_dot_parts >= 1;
+
+    let mut out = String::with_capacity(run.len());
+    let mut seg_start = 0usize;
+    for (idx, ch) in run.char_indices() {
+        if matches!(ch, '-' | '_' | '/' | ':' | '.' | ',') {
+            if idx > seg_start {
+                out.push_str(&fix_alnum_segment(
+                    &run[seg_start..idx],
+                    in_numeric_dotted_run,
+                ));
+            }
+            out.push(ch);
+            seg_start = idx + ch.len_utf8();
+        }
+    }
+    if seg_start < run.len() {
+        out.push_str(&fix_alnum_segment(&run[seg_start..], in_numeric_dotted_run));
+    }
+    out
+}
+
+fn filter_code_serial_line(line: &str) -> String {
+    let normalized = normalize_fullwidth_line(line);
+    let collapsed = collapse_code_spaces(&normalized);
+    if collapsed.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(collapsed.len());
+    let mut run_start: Option<usize> = None;
+
+    for (idx, ch) in collapsed.char_indices() {
+        if is_code_run_char(ch) {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else {
+            if let Some(start) = run_start.take() {
+                out.push_str(&fix_code_run(&collapsed[start..idx]));
+            }
+            out.push(ch);
+        }
+    }
+    if let Some(start) = run_start {
+        out.push_str(&fix_code_run(&collapsed[start..]));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -745,5 +1316,128 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_document(&doc, FormatMode::TableTsv), "項目\t値\n\t999");
+    }
+
+    #[test]
+    fn markdown_mode_formats_table_as_gfm_with_optional_captions_and_pipe_escape() {
+        let doc = OcrDocument {
+            language: "ja".into(),
+            lines: vec![
+                OcrLineBox {
+                    text: "部品発注リスト".into(),
+                    words: vec![wb("部品発注リスト", 20.0, 10.0, 220.0, 22.0)],
+                },
+                OcrLineBox {
+                    text: "部品番号 品名 数量".into(),
+                    words: vec![
+                        wb("部品番号", 20.0, 60.0, 80.0, 20.0),
+                        wb("品名", 180.0, 60.0, 40.0, 20.0),
+                        wb("数量", 360.0, 60.0, 40.0, 20.0),
+                    ],
+                },
+                OcrLineBox {
+                    text: "R102 A|B抵抗 20".into(),
+                    words: vec![
+                        wb("R102", 20.0, 100.0, 50.0, 20.0),
+                        wb("A|B抵抗", 180.0, 100.0, 80.0, 20.0),
+                        wb("20", 365.0, 100.0, 25.0, 20.0),
+                    ],
+                },
+                OcrLineBox {
+                    text: "合計 20".into(),
+                    words: vec![
+                        wb("合計", 20.0, 140.0, 40.0, 20.0),
+                        wb("20", 365.0, 140.0, 25.0, 20.0),
+                    ],
+                },
+                OcrLineBox {
+                    text: "・備考テスト".into(),
+                    words: vec![wb("・備考テスト", 20.0, 190.0, 180.0, 20.0)],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let md = format_document(&doc, FormatMode::Markdown);
+        assert_eq!(
+            md,
+            "部品発注リスト\n\n| 部品番号 | 品名 | 数量 |\n| --- | --- | --- |\n| R102 | A\\|B抵抗 | 20 |\n| 合計 |  | 20 |\n\n- 備考テスト"
+        );
+    }
+
+    #[test]
+    fn markdown_mode_separates_continuous_append_blocks_cleanly() {
+        let block1 = OcrDocument {
+            language: "ja".into(),
+            lines: vec![
+                OcrLineBox {
+                    text: "項目 値".into(),
+                    words: vec![
+                        wb("項目", 10.0, 10.0, 40.0, 20.0),
+                        wb("値", 160.0, 10.0, 25.0, 20.0),
+                    ],
+                },
+                OcrLineBox {
+                    text: "電圧 3.3V".into(),
+                    words: vec![
+                        wb("電圧", 10.0, 50.0, 40.0, 20.0),
+                        wb("3.3V", 160.0, 50.0, 45.0, 20.0),
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+        let block2 = OcrDocument {
+            language: "ja".into(),
+            lines: vec![
+                OcrLineBox {
+                    text: "・確認事項1".into(),
+                    words: vec![],
+                },
+                OcrLineBox {
+                    text: "• 確認事項2".into(),
+                    words: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let combined = format_documents(&[block1, block2], FormatMode::Markdown);
+        assert_eq!(
+            combined,
+            "| 項目 | 値 |\n| --- | --- |\n| 電圧 | 3.3V |\n\n- 確認事項1\n- 確認事項2"
+        );
+    }
+
+    #[test]
+    fn code_serial_filter_fixes_pcb_serial_hex_and_fullwidth_without_breaking_english_words() {
+        // PCB silkscreen, hex, serial numbers, pure numeric confusions, and fullwidth ASCII
+        assert_eq!(filter_code_serial_text("R1O2  C04  Ul2  U|2"), "R102 C04 U12 U12");
+        assert_eq!(filter_code_serial_text("Ox1AOF  0x 1AlO  0xDEAD_BEEF"), "0x1A0F 0x1A10 0xDEAD_BEEF");
+        assert_eq!(filter_code_serial_text("SN - 2O26 - O4l8"), "SN-2026-0418");
+        assert_eq!(filter_code_serial_text("Ｒ１Ｏ２　ＳＮ－２０２６－０４１８"), "R102 SN-2026-0418");
+        assert_eq!(filter_code_serial_text("R 102  C 04  3 . 3V  100 , 000"), "R102 C04 3.3V 100,000");
+        assert_eq!(filter_code_serial_text("12S4  8B0  10O  O418  l234"), "1254 880 100 0418 1234");
+        assert_eq!(filter_code_serial_text("192.16B.O.l"), "192.168.0.1");
+        assert_eq!(filter_code_serial_text("STM32F4O1  RO102  UI12"), "STM32F401 R0102 U112");
+        assert_eq!(filter_code_serial_text("RIØ2  CØ4  2Ø  LOT-AlØ8"), "R102 C04 20 LOT-A108");
+
+        // Normal English words, technical acronyms, URLs, and Japanese katakana MUST NOT be corrupted
+        assert_eq!(
+            filter_code_serial_text("Hello World OPEN SERIAL BOARD IO OK BUILD"),
+            "Hello World OPEN SERIAL BOARD IO OK BUILD"
+        );
+        assert_eq!(
+            filter_code_serial_text("ISO9001 BIOS12 IO123 GPIO12 I2C USB3 H2O CO2 S1 B2"),
+            "ISO9001 BIOS12 IO123 GPIO12 I2C USB3 H2O CO2 S1 B2"
+        );
+        assert_eq!(
+            filter_code_serial_text("https://example.com/v1/info"),
+            "https://example.com/v1/info"
+        );
+        assert_eq!(
+            filter_code_serial_text("コード・数値モードのシリアル確認: SN-2O26-O4l8"),
+            "コード・数値モードのシリアル確認: SN-2026-0418"
+        );
     }
 }

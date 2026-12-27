@@ -16,11 +16,20 @@ use gpui::{
 };
 
 use crate::capture::{self, ClipboardImagePayload};
-use crate::formatter::{FormatMode, OcrDocument, clean_japanese_spaces, format_document};
+use crate::formatter::{
+    FormatMode, OcrDocument, clean_japanese_spaces, filter_code_serial_text, format_document,
+    format_documents, format_markdown_from_text,
+};
 use crate::history::{self, HistoryEntry, HistoryStore, format_relative_time};
 use crate::ocr::{self, OcrLanguageInfo, OcrRunResult, UsedOcrEngine};
 use crate::onnx_ocr::{self, ModelDownloadProgress, ModelInstallStatus};
+use crate::sample_image;
+use crate::sendto;
 use crate::settings::{self, CaptureHotkey, OcrEngineMode, Settings, StoredWindowBounds};
+use crate::ui::command_palette::{
+    CommandPaletteState, PaletteItem, PaletteLabels, PaletteSelectNext, PaletteSelectPrev,
+    filter_items, keycap, render_command_palette,
+};
 use crate::ui::floating_toast::{
     FloatingToastAction, FloatingToastPayload, FloatingToastView, TOAST_LOGICAL_HEIGHT,
     TOAST_LOGICAL_WIDTH,
@@ -51,6 +60,7 @@ actions!(
         TriggerPasteOcr,
         TriggerOpenImage,
         TriggerCopyAll,
+        ToggleCommandPalette,
         CloseOverlay,
     ]
 );
@@ -63,8 +73,31 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-v", TriggerPasteOcr, Some("SnapMain")),
         KeyBinding::new("ctrl-o", TriggerOpenImage, Some("SnapMain")),
         KeyBinding::new("ctrl-shift-c", TriggerCopyAll, Some("SnapMain")),
+        KeyBinding::new("ctrl-k", ToggleCommandPalette, Some("SnapMain")),
         KeyBinding::new("escape", CloseOverlay, Some("SnapMain")),
     ]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteAction {
+    SnipOcr,
+    PasteOcr,
+    OpenImage,
+    TrySample,
+    SetMode(FormatMode),
+    CopyMarkdown,
+    CopyTsv,
+    CopyAll,
+    ToggleAppendMode,
+    ToggleQuickMode,
+    ToggleSourcePreview,
+    ToggleTheme,
+    ToggleLanguage,
+    ToggleSendTo,
+    OpenOcrEngine,
+    OpenSettings,
+    CheckUpdates,
+    ClearHistory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +214,8 @@ pub struct MainView {
     thumb_cache: HashMap<String, Arc<RenderImage>>,
     result_editor: Entity<TextArea>,
     search_input: Entity<TextInput>,
+    palette: CommandPaletteState,
+    sendto_registered: bool,
     floating_toast_window: Option<WindowHandle<FloatingToastView>>,
     last_engine_tag: String,
     last_was_appended: bool,
@@ -232,6 +267,37 @@ impl MainView {
                 cx,
             )
         });
+        let palette = CommandPaletteState::new(s.palette_placeholder, theme, cx);
+        let sendto_registered = sendto::is_registered();
+
+        // Subscribe to Command Palette search input events (incremental filter, Enter execute, Esc close).
+        cx.subscribe_in(
+            &palette.input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => {
+                    this.palette.selected_index = 0;
+                    this.palette.scroll_handle.scroll_to_item(0);
+                    cx.notify();
+                }
+                TextInputEvent::Submit => {
+                    let items = this.build_palette_items(cx);
+                    let filtered = filter_items(&items, this.palette.query(cx));
+                    if let Some(&item_idx) =
+                        filtered.get(this.palette.selected_index.min(filtered.len().saturating_sub(1)))
+                        && items[item_idx].enabled
+                    {
+                        let action = items[item_idx].action;
+                        this.execute_palette_action(action, window, cx);
+                    }
+                }
+                TextInputEvent::Escape => {
+                    this.close_palette(window, cx);
+                }
+                TextInputEvent::PasteImageRequested => {}
+            },
+        )
+        .detach();
 
         // Subscribe to source-preview hover & single-line click-to-copy events.
         cx.subscribe(
@@ -279,10 +345,11 @@ impl MainView {
                 this.start_clipboard_ocr(false, cx);
             }
             TextAreaEvent::ActiveLineChanged(line_opt) => {
-                let preview_line = if this.settings.format_mode == FormatMode::SingleLine {
-                    None
-                } else {
-                    line_opt.and_then(|l| l.checked_sub(this.preview_line_offset))
+                let preview_line = match this.settings.format_mode {
+                    FormatMode::Standard | FormatMode::CodeSerial => {
+                        line_opt.and_then(|l| l.checked_sub(this.preview_line_offset))
+                    }
+                    FormatMode::SingleLine | FormatMode::TableTsv | FormatMode::Markdown => None,
                 };
                 this.source_preview.update(cx, |prev, cx| {
                     prev.set_external_highlight_line(preview_line, cx);
@@ -295,6 +362,7 @@ impl MainView {
             TextInputEvent::Changed => {
                 cx.notify();
             }
+            TextInputEvent::Submit => {}
             TextInputEvent::Escape => {
                 if !this.search_input.read(cx).text().is_empty() {
                     this.search_input.update(cx, |input, cx| input.clear(cx));
@@ -443,6 +511,8 @@ impl MainView {
             thumb_cache: HashMap::new(),
             result_editor,
             search_input,
+            palette,
+            sendto_registered,
             floating_toast_window: None,
             last_engine_tag: String::new(),
             last_was_appended: false,
@@ -478,6 +548,9 @@ impl MainView {
             view.trigger_update_check(false, cx);
         }
 
+        // Focus root immediately so Ctrl+K / Ctrl+O / Ctrl+V work right after launch.
+        window.focus(&view.focus_handle, cx);
+
         view
     }
 
@@ -504,7 +577,397 @@ impl MainView {
     }
 
     fn is_modal_blocking(&self) -> bool {
-        self.is_dialog_open || self.is_snipping || self.overlay != ActiveOverlay::None
+        self.is_dialog_open
+            || self.is_snipping
+            || self.palette.open
+            || self.overlay != ActiveOverlay::None
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_overlay_locked() || self.is_dialog_open || self.is_snipping {
+            return;
+        }
+        self.overlay = ActiveOverlay::None;
+        self.sendto_registered = sendto::is_registered();
+        self.palette.open(window, cx);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.open {
+            self.palette.close(&self.focus_handle, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.open {
+            self.close_palette(window, cx);
+        } else {
+            self.open_palette(window, cx);
+        }
+    }
+
+    fn build_palette_items(&self, cx: &App) -> Vec<PaletteItem<PaletteAction>> {
+        let s = self.strings();
+        let has_content = !self.result_editor.read(cx).text().trim().is_empty()
+            || self.active_doc.is_some();
+        let has_preview = self.source_preview.read(cx).has_image();
+        let has_unpinned = self.history.entries.iter().any(|e| !e.pinned);
+        let snip_shortcut = match self.settings.capture_hotkey {
+            CaptureHotkey::CtrlAltK => Some("Ctrl+Alt+K"),
+            CaptureHotkey::CtrlAltO => Some("Ctrl+Alt+O"),
+            CaptureHotkey::AltShiftO => Some("Alt+Shift+O"),
+            CaptureHotkey::Off => None,
+        };
+        let on_off = |enabled: bool| -> &'static str {
+            if enabled { "ON" } else { "OFF" }
+        };
+        let sendto_title = if self.sendto_registered {
+            s.pal_sendto_unregister
+        } else {
+            s.pal_sendto_register
+        };
+
+        vec![
+            PaletteItem {
+                action: PaletteAction::SnipOcr,
+                title: s.pal_snip.into(),
+                subtitle: Some(s.pal_snip_sub.into()),
+                shortcut: snip_shortcut,
+                keywords: "snip capture region screenshot ocr 切り抜き 範囲 スクリーンショット".into(),
+                enabled: !self.is_ocr_running,
+            },
+            PaletteItem {
+                action: PaletteAction::TrySample,
+                title: s.pal_sample.into(),
+                subtitle: Some(s.pal_sample_sub.into()),
+                shortcut: None,
+                keywords: "sample demo try onboarding test サンプル 試す テスト 体験".into(),
+                enabled: !self.is_ocr_running,
+            },
+            PaletteItem {
+                action: PaletteAction::PasteOcr,
+                title: s.pal_paste.into(),
+                subtitle: Some(s.pal_paste_sub.into()),
+                shortcut: Some("Ctrl+V"),
+                keywords: "paste clipboard image ocr 貼付 貼り付け クリップボード".into(),
+                enabled: !self.is_ocr_running,
+            },
+            PaletteItem {
+                action: PaletteAction::OpenImage,
+                title: s.pal_open.into(),
+                subtitle: Some(s.pal_open_sub.into()),
+                shortcut: Some("Ctrl+O"),
+                keywords: "open file image png jpg webp 画像 開く ファイル".into(),
+                enabled: !self.is_ocr_running,
+            },
+            PaletteItem {
+                action: PaletteAction::SetMode(FormatMode::Standard),
+                title: format!("{}: {}", s.pal_mode_prefix, s.mode_standard),
+                subtitle: Some(s.pal_mode_standard_sub.into()),
+                shortcut: None,
+                keywords: "format mode standard text 整形 モード 標準".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::SetMode(FormatMode::SingleLine),
+                title: format!("{}: {}", s.pal_mode_prefix, s.mode_single_line),
+                subtitle: Some(s.pal_mode_single_sub.into()),
+                shortcut: None,
+                keywords: "format mode single line join 1line 整形 モード 1行 連結".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::SetMode(FormatMode::TableTsv),
+                title: format!("{}: {}", s.pal_mode_prefix, s.mode_table_tsv),
+                subtitle: Some(s.pal_mode_tsv_sub.into()),
+                shortcut: None,
+                keywords: "format mode table tsv excel spreadsheet 整形 モード 表 エクセル".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::SetMode(FormatMode::Markdown),
+                title: format!("{}: {}", s.pal_mode_prefix, s.mode_markdown),
+                subtitle: Some(s.pal_mode_markdown_sub.into()),
+                shortcut: None,
+                keywords: "format mode markdown md gfm table 整形 モード マークダウン 表".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::SetMode(FormatMode::CodeSerial),
+                title: format!("{}: {}", s.pal_mode_prefix, s.mode_code_serial),
+                subtitle: Some(s.pal_mode_code_sub.into()),
+                shortcut: None,
+                keywords: "format mode code serial number pcb silk filter hex コード 数値 型番 シリアル 基板 誤認".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::CopyMarkdown,
+                title: s.pal_copy_md.into(),
+                subtitle: Some(s.pal_copy_md_sub.into()),
+                shortcut: None,
+                keywords: "copy markdown md gfm table export コピー マークダウン 表 差し込み".into(),
+                enabled: has_content,
+            },
+            PaletteItem {
+                action: PaletteAction::CopyTsv,
+                title: s.pal_copy_tsv.into(),
+                subtitle: Some(s.pal_copy_tsv_sub.into()),
+                shortcut: None,
+                keywords: "copy tsv excel table spreadsheet export コピー エクセル 表".into(),
+                enabled: has_content,
+            },
+            PaletteItem {
+                action: PaletteAction::CopyAll,
+                title: s.pal_copy_all.into(),
+                subtitle: None,
+                shortcut: Some("Ctrl+Shift+C"),
+                keywords: "copy all result clipboard text コピー 結果 全文".into(),
+                enabled: has_content,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleAppendMode,
+                title: format!("{} ({})", s.pal_toggle_append, on_off(self.settings.append_mode)),
+                subtitle: Some(s.tooltip_append_mode.into()),
+                shortcut: None,
+                keywords: "append continuous multi snip 連続 追記 トグル".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleQuickMode,
+                title: format!("{} ({})", s.pal_toggle_quick, on_off(self.settings.quick_mode)),
+                subtitle: Some(s.tooltip_quick_mode.into()),
+                shortcut: None,
+                keywords: "quick mode toast silent クイック トースト".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleSourcePreview,
+                title: format!(
+                    "{} ({})",
+                    s.pal_toggle_preview,
+                    on_off(self.settings.show_source_preview)
+                ),
+                subtitle: Some(s.tooltip_preview_toggle.into()),
+                shortcut: None,
+                keywords: "preview source image box highlight 元画像 プレビュー ハイライト".into(),
+                enabled: has_preview,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleTheme,
+                title: s.pal_toggle_theme.into(),
+                subtitle: Some(if self.settings.theme.to_theme().is_dark {
+                    "Dark → Light".into()
+                } else {
+                    "Light → Dark".into()
+                }),
+                shortcut: None,
+                keywords: "theme dark light appearance テーマ ダーク ライト 外観".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleLanguage,
+                title: s.pal_toggle_lang.into(),
+                subtitle: Some(format!("Current: {}", self.settings.ui_language.code())),
+                shortcut: None,
+                keywords: "language ja en japanese english 言語 日本語 英語".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ToggleSendTo,
+                title: sendto_title.into(),
+                subtitle: Some(s.pal_sendto_sub.into()),
+                shortcut: None,
+                keywords: "sendto explorer shell context menu shortcut 送る 登録 解除 右クリック".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::OpenOcrEngine,
+                title: s.pal_ocr_engine.into(),
+                subtitle: Some(self.current_ocr_engine_badge(&s)),
+                shortcut: None,
+                keywords: "ocr engine onnx ppocr model windows エンジン モデル".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::OpenSettings,
+                title: s.pal_settings.into(),
+                subtitle: None,
+                shortcut: None,
+                keywords: "settings preferences hotkey tray 設定 ホットキー トレイ".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::CheckUpdates,
+                title: s.pal_check_updates.into(),
+                subtitle: Some(format!("v{CURRENT_VERSION}")),
+                shortcut: None,
+                keywords: "update version release check 更新 アップデート 確認".into(),
+                enabled: true,
+            },
+            PaletteItem {
+                action: PaletteAction::ClearHistory,
+                title: s.pal_clear_history.into(),
+                subtitle: None,
+                shortcut: None,
+                keywords: "clear delete history 履歴 削除 全消去".into(),
+                enabled: has_unpinned,
+            },
+        ]
+    }
+
+    fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+        match action {
+            PaletteAction::SnipOcr => self.start_snip_ocr(false, cx),
+            PaletteAction::PasteOcr => self.start_clipboard_ocr(false, cx),
+            PaletteAction::OpenImage => self.open_image_dialog(cx),
+            PaletteAction::TrySample => self.start_sample_ocr(cx),
+            PaletteAction::SetMode(mode) => self.set_format_mode(mode, cx),
+            PaletteAction::CopyMarkdown => self.copy_formatted_as(FormatMode::Markdown, cx),
+            PaletteAction::CopyTsv => self.copy_formatted_as(FormatMode::TableTsv, cx),
+            PaletteAction::CopyAll => {
+                let txt = self.result_editor.read(cx).text().to_string();
+                self.copy_to_clipboard(&txt, None, cx);
+            }
+            PaletteAction::ToggleAppendMode => self.toggle_append_mode(cx),
+            PaletteAction::ToggleQuickMode => self.toggle_quick_mode(cx),
+            PaletteAction::ToggleSourcePreview => self.toggle_source_preview(cx),
+            PaletteAction::ToggleTheme => self.toggle_theme(cx),
+            PaletteAction::ToggleLanguage => self.toggle_ui_language(cx),
+            PaletteAction::ToggleSendTo => self.toggle_sendto(cx),
+            PaletteAction::OpenOcrEngine => {
+                self.model_status = onnx_ocr::check_model_status();
+                self.overlay = ActiveOverlay::OcrLangMenu;
+                cx.notify();
+            }
+            PaletteAction::OpenSettings => {
+                self.sendto_registered = sendto::is_registered();
+                self.overlay = ActiveOverlay::Settings;
+                cx.notify();
+            }
+            PaletteAction::CheckUpdates => {
+                let trigger = self.update_available.is_none();
+                self.open_update_modal(trigger, cx);
+            }
+            PaletteAction::ClearHistory => self.clear_history(cx),
+        }
+    }
+
+    fn toggle_sendto(&mut self, cx: &mut Context<Self>) {
+        let s = self.strings();
+        if sendto::is_registered() {
+            match sendto::unregister() {
+                Ok(_) => {
+                    self.sendto_registered = false;
+                    self.set_toast(s.sendto_toast_unregistered, StatusTone::Success, cx);
+                }
+                Err(err) => {
+                    self.sendto_registered = sendto::is_registered();
+                    self.set_toast(
+                        format!("{}: {err}", s.sendto_toast_failed),
+                        StatusTone::Danger,
+                        cx,
+                    );
+                }
+            }
+        } else {
+            match sendto::register() {
+                Ok(_) => {
+                    self.sendto_registered = true;
+                    self.set_toast(s.sendto_toast_registered, StatusTone::Success, cx);
+                }
+                Err(err) => {
+                    self.sendto_registered = sendto::is_registered();
+                    self.set_toast(
+                        format!("{}: {err}", s.sendto_toast_failed),
+                        StatusTone::Danger,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn start_sample_ocr(&mut self, cx: &mut Context<Self>) {
+        if self.is_ocr_running || self.is_overlay_locked() || self.is_dialog_open || self.is_snipping
+        {
+            return;
+        }
+        self.overlay = ActiveOverlay::None;
+        self.palette.open = false;
+        self.is_ocr_running = true;
+        self.status_text = self.strings().status_processing.into();
+        self.status_tone = StatusTone::Neutral;
+        cx.notify();
+
+        let engine_mode = self.settings.ocr_engine;
+        let lang = self.settings.ocr_language.clone();
+        let failed_prefix = self.strings().onboarding_sample_failed.to_string();
+
+        let (tx, rx) = async_channel::bounded::<OcrTaskOutput>(1);
+        let _ = std::thread::Builder::new()
+            .name("kiriocr-sample-ocr".into())
+            .spawn(move || {
+                let result = sample_image::ensure_sample_demo_png()
+                    .map_err(|e| format!("{failed_prefix}: {e}"))
+                    .and_then(|path| ocr::recognize_image_file(&path, engine_mode, &lang));
+                let _ = tx.send_blocking(OcrTaskOutput {
+                    source_label: sample_image::SAMPLE_FILE_NAME.to_string(),
+                    result,
+                });
+            });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(output) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.is_ocr_running = false;
+                    view.apply_ocr_output(output, false, false, true, cx);
+                });
+            } else {
+                let _ = this.update(cx, |view, cx| {
+                    view.is_ocr_running = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn copy_formatted_as(&mut self, mode: FormatMode, cx: &mut Context<Self>) {
+        let formatted = if !self.active_doc_segments.is_empty() {
+            format_documents(&self.active_doc_segments, mode)
+        } else if let Some(doc) = &self.active_doc {
+            format_document(doc, mode)
+        } else {
+            let current = self.result_editor.read(cx).text().to_string();
+            if current.trim().is_empty() {
+                return;
+            }
+            match mode {
+                FormatMode::Markdown => format_markdown_from_text(&current),
+                FormatMode::CodeSerial => filter_code_serial_text(&current),
+                FormatMode::SingleLine => clean_japanese_spaces(&current.replace('\n', " ")),
+                FormatMode::Standard | FormatMode::TableTsv => current,
+            }
+        };
+
+        if formatted.trim().is_empty() {
+            return;
+        }
+        let s = self.strings();
+        let msg = match mode {
+            FormatMode::Markdown => s.status_copied_markdown.to_string(),
+            FormatMode::TableTsv => s.status_copied_tsv.to_string(),
+            _ => format!("{} · {}", mode_label(mode, &s), s.status_copied),
+        };
+        self.copy_to_clipboard(&formatted, Some(msg), cx);
     }
 
     fn persist_settings(&self) {
@@ -568,6 +1031,7 @@ impl MainView {
 
         if !self.force_quit && self.settings.close_to_tray {
             self.overlay = ActiveOverlay::None;
+            self.palette.open = false;
             show_window(self.main_hwnd, false);
             cx.notify();
             false
@@ -761,6 +1225,7 @@ impl MainView {
             return;
         }
         self.overlay = ActiveOverlay::None;
+        self.palette.open = false;
         self.is_snipping = true;
         cx.notify();
 
@@ -865,6 +1330,7 @@ impl MainView {
             return;
         }
         self.overlay = ActiveOverlay::None;
+        self.palette.open = false;
         self.is_ocr_running = true;
         self.status_text = self.strings().status_processing.into();
         self.status_tone = StatusTone::Neutral;
@@ -966,6 +1432,7 @@ impl MainView {
             return;
         }
         self.overlay = ActiveOverlay::None;
+        self.palette.open = false;
         self.is_ocr_running = true;
         self.status_text = self.strings().status_processing.into();
         self.status_tone = StatusTone::Neutral;
@@ -1029,8 +1496,15 @@ impl MainView {
                 let formatted = format_document(&doc, mode);
                 let existing_text = self.result_editor.read(cx).text().to_string();
                 let did_append = append_mode && !existing_text.trim().is_empty();
+                let is_sample = output.source_label == sample_image::SAMPLE_FILE_NAME;
                 let final_text = if did_append {
-                    append_ocr_text(&existing_text, &formatted)
+                    if mode == FormatMode::Markdown {
+                        let base = existing_text.trim_end_matches(['\r', '\n']);
+                        let next = formatted.trim_start_matches(['\r', '\n']);
+                        format!("{base}\n\n{next}")
+                    } else {
+                        append_ocr_text(&existing_text, &formatted)
+                    }
                 } else {
                     formatted.clone()
                 };
@@ -1077,10 +1551,15 @@ impl MainView {
                 let _ = history::save_history(&self.history);
 
                 if did_append {
-                    self.preview_line_offset = existing_text
+                    let base_lines = existing_text
                         .trim_end_matches(['\r', '\n'])
                         .lines()
                         .count();
+                    self.preview_line_offset = if mode == FormatMode::Markdown {
+                        base_lines.saturating_add(1)
+                    } else {
+                        base_lines
+                    };
                     self.active_doc_segments.push(doc.clone());
                 } else {
                     self.preview_line_offset = 0;
@@ -1107,6 +1586,13 @@ impl MainView {
                     };
                     self.copy_to_clipboard(&final_text, Some(msg), cx);
                     self.show_floating_toast(final_text, cx);
+                } else if is_sample {
+                    let msg = format!("{} ({engine_tag} · {elapsed_s:.2}s)", s.onboarding_sample_loaded);
+                    if self.settings.auto_copy {
+                        self.copy_to_clipboard(&final_text, Some(msg), cx);
+                    } else {
+                        self.set_toast(msg, StatusTone::Success, cx);
+                    }
                 } else if self.settings.auto_copy || did_append {
                     let msg = if did_append {
                         format!("{} ({engine_tag} · {elapsed_s:.2}s)", s.status_appended_copied)
@@ -1151,23 +1637,25 @@ impl MainView {
         self.persist_settings();
 
         let new_text = if !self.active_doc_segments.is_empty() {
-            let mut combined = String::new();
-            let mut offset = 0usize;
             let last_idx = self.active_doc_segments.len().saturating_sub(1);
-            for (idx, seg) in self.active_doc_segments.iter().enumerate() {
-                let part = format_document(seg, mode);
-                if idx == last_idx {
-                    offset = if combined.trim().is_empty() {
-                        0
-                    } else {
-                        combined.trim_end_matches(['\r', '\n']).lines().count()
-                    };
+            let prefix = if last_idx > 0 {
+                format_documents(&self.active_doc_segments[..last_idx], mode)
+            } else {
+                String::new()
+            };
+            self.preview_line_offset = if prefix.trim().is_empty() {
+                0
+            } else {
+                let prefix_lines = prefix.trim_end_matches(['\r', '\n']).lines().count();
+                if mode == FormatMode::Markdown {
+                    prefix_lines.saturating_add(1)
+                } else {
+                    prefix_lines
                 }
-                combined = append_ocr_text(&combined, &part);
-            }
-            self.preview_line_offset = offset;
-            Some(combined)
+            };
+            Some(format_documents(&self.active_doc_segments, mode))
         } else if let Some(doc) = &self.active_doc {
+            self.preview_line_offset = 0;
             Some(format_document(doc, mode))
         } else {
             let current = self.result_editor.read(cx).text().to_string();
@@ -1181,6 +1669,8 @@ impl MainView {
                         .collect::<Vec<_>>()
                         .join("\n"),
                     FormatMode::SingleLine => clean_japanese_spaces(&current.replace('\n', " ")),
+                    FormatMode::Markdown => format_markdown_from_text(&current),
+                    FormatMode::CodeSerial => filter_code_serial_text(&current),
                 };
                 Some(fallback)
             }
@@ -1215,11 +1705,14 @@ impl MainView {
         self.active_doc_segments = vec![entry.document.clone()];
         let total_lines = entry.text.trim_end_matches(['\r', '\n']).lines().count();
         let doc_lines = crate::formatter::clean_lines(&entry.document).len();
-        self.preview_line_offset = if entry.mode == FormatMode::Standard && total_lines > doc_lines {
-            total_lines - doc_lines
-        } else {
-            0
-        };
+        self.preview_line_offset =
+            if matches!(entry.mode, FormatMode::Standard | FormatMode::CodeSerial)
+                && total_lines > doc_lines
+            {
+                total_lines - doc_lines
+            } else {
+                0
+            };
         self.settings.format_mode = entry.mode;
         self.result_editor.update(cx, |ed, cx| {
             ed.set_external_highlight_line(None, cx);
@@ -1319,6 +1812,7 @@ impl MainView {
             .update(cx, |ed, cx| ed.set_theme(theme, cx));
         self.search_input
             .update(cx, |inp, cx| inp.set_theme(theme, cx));
+        self.palette.set_theme(theme, cx);
         self.persist_settings();
         cx.notify();
     }
@@ -1334,6 +1828,7 @@ impl MainView {
         self.search_input.update(cx, |inp, cx| {
             inp.set_placeholder(s.history_search_placeholder, cx)
         });
+        self.palette.set_placeholder(s.palette_placeholder, cx);
         if self.copied_flash {
             self.status_text = s.status_copied.into();
         } else if self.status_tone == StatusTone::Neutral && !self.is_ocr_running {
@@ -1659,12 +2154,13 @@ impl MainView {
 
     fn render_toolbar(&self, t: Theme, s: &Strings, cx: &mut Context<Self>) -> impl IntoElement {
         let has_update = self.update_available.is_some();
-        let show_tooltips = self.overlay == ActiveOverlay::None;
+        let show_tooltips = self.overlay == ActiveOverlay::None && !self.palette.open;
         let update_tooltip: SharedString = match &self.update_available {
             Some(info) => format!("{} (v{})", s.update_available_prefix, info.version).into(),
             None => format!("{} (v{CURRENT_VERSION})", s.tooltip_update).into(),
         };
         let snip_tooltip: SharedString = s.tooltip_snip_text(self.settings.capture_hotkey).into();
+        let palette_tooltip: SharedString = s.tooltip_palette.into();
         let settings_tooltip: SharedString = s.tooltip_settings.into();
         let engine_tooltip: SharedString = s.tooltip_ocr_engine.into();
         let quick_tooltip: SharedString = s.tooltip_quick_mode.into();
@@ -1943,6 +2439,46 @@ impl MainView {
                     )
                     .child(
                         div()
+                            .id("btn-command-palette")
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(if self.palette.open {
+                                t.accent_soft
+                            } else {
+                                t.card_bg
+                            })
+                            .border_1()
+                            .border_color(if self.palette.open {
+                                t.accent
+                            } else {
+                                t.border
+                            })
+                            .hover(|st| st.bg(t.card_hover).border_color(t.accent))
+                            .cursor(CursorStyle::PointingHand)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(if self.palette.open {
+                                t.accent
+                            } else {
+                                t.text_secondary
+                            })
+                            .when(show_tooltips, |el| {
+                                el.tooltip(move |_, cx| {
+                                    let text = palette_tooltip.clone();
+                                    cx.new(|_| HoverTooltip { text, theme: t }).into()
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_palette(window, cx);
+                            }))
+                            .child(">_"),
+                    )
+                    .child(
+                        div()
                             .id("btn-open-settings")
                             .size(px(28.0))
                             .rounded(px(6.0))
@@ -1967,6 +2503,7 @@ impl MainView {
                                 })
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.sendto_registered = sendto::is_registered();
                                 this.overlay = if this.overlay == ActiveOverlay::Settings {
                                     ActiveOverlay::None
                                 } else {
@@ -2049,14 +2586,29 @@ impl MainView {
         let has_preview = self.source_preview.read(cx).has_image();
         let preview_open = has_preview && self.settings.show_source_preview;
         let preview_box_count = self.source_preview.read(cx).box_count();
-        let show_tooltips = self.overlay == ActiveOverlay::None;
+        let show_tooltips = self.overlay == ActiveOverlay::None && !self.palette.open;
         let preview_tooltip: SharedString = s.tooltip_preview_toggle.into();
         let smart_chip = detect_smart_chip(&current_text, self.active_doc.as_ref());
+        let has_content = !current_text.trim().is_empty() || self.active_doc.is_some();
+        let show_onboarding = !has_content && !self.is_ocr_running;
+        let try_sample_tooltip: SharedString = s.onboarding_try_sample_tooltip.into();
+        let primary_shortcut_key = if self.settings.capture_hotkey.is_enabled() {
+            self.settings.capture_hotkey.display_label()
+        } else {
+            "Ctrl+V"
+        };
+        let primary_shortcut_label = if self.settings.capture_hotkey.is_enabled() {
+            s.onboarding_shortcut_snip
+        } else {
+            s.onboarding_shortcut_paste
+        };
 
         let modes = [
-            ("mode-standard", FormatMode::Standard, s.mode_standard),
-            ("mode-single", FormatMode::SingleLine, s.mode_single_line),
-            ("mode-table", FormatMode::TableTsv, s.mode_table_tsv),
+            ("mode-standard", FormatMode::Standard, s.tab_standard, s.mode_standard),
+            ("mode-single", FormatMode::SingleLine, s.tab_single_line, s.mode_single_line),
+            ("mode-table", FormatMode::TableTsv, s.tab_table_tsv, s.mode_table_tsv),
+            ("mode-markdown", FormatMode::Markdown, s.tab_markdown, s.mode_markdown),
+            ("mode-code", FormatMode::CodeSerial, s.tab_code_serial, s.mode_code_serial),
         ];
 
         div()
@@ -2079,24 +2631,25 @@ impl MainView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .flex_shrink_0()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(3.0))
+                                    .gap(px(2.0))
                                     .p(px(2.0))
                                     .rounded(px(7.0))
                                     .bg(t.bar_bg)
                                     .border_1()
                                     .border_color(t.border)
-                                    .children(modes.into_iter().map(|(id, mode, label)| {
+                                    .children(modes.into_iter().map(|(id, mode, tab_label, full_label)| {
                                         let active = self.settings.format_mode == mode;
+                                        let tip: SharedString = full_label.into();
                                         div()
                                             .id(id)
                                             .h(px(24.0))
-                                            .px(px(8.0))
+                                            .px(px(7.0))
                                             .rounded(px(5.0))
                                             .bg(if active {
                                                 t.accent
@@ -2113,7 +2666,8 @@ impl MainView {
                                             .cursor(CursorStyle::PointingHand)
                                             .flex()
                                             .items_center()
-                                            .text_size(px(11.5))
+                                            .flex_shrink_0()
+                                            .text_size(px(11.0))
                                             .font_weight(if active {
                                                 gpui::FontWeight::SEMIBOLD
                                             } else {
@@ -2124,10 +2678,16 @@ impl MainView {
                                             } else {
                                                 t.text_secondary
                                             })
+                                            .when(show_tooltips, |btn| {
+                                                btn.tooltip(move |_, cx| {
+                                                    let text = tip.clone();
+                                                    cx.new(|_| HoverTooltip { text, theme: t }).into()
+                                                })
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.set_format_mode(mode, cx);
                                             }))
-                                            .child(label)
+                                            .child(tab_label)
                                     })),
                             )
                             .when(has_preview, |el| {
@@ -2181,11 +2741,11 @@ impl MainView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .flex_shrink_0()
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.0))
                                     .text_color(t.text_muted)
                                     .flex_shrink_0()
                                     .child(stats_label),
@@ -2194,7 +2754,7 @@ impl MainView {
                                 div()
                                     .id("btn-copy-result")
                                     .h(px(28.0))
-                                    .px(px(11.0))
+                                    .px(px(10.0))
                                     .rounded(px(6.0))
                                     .bg(if self.copied_flash {
                                         t.success_bg
@@ -2212,7 +2772,7 @@ impl MainView {
                                     .flex()
                                     .items_center()
                                     .flex_shrink_0()
-                                    .text_size(px(12.0))
+                                    .text_size(px(11.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(if self.copied_flash {
                                         t.success
@@ -2231,70 +2791,141 @@ impl MainView {
                             ),
                     ),
             )
-            .when_some(smart_chip, |el, chip| {
-                // Single subtle smart action chip (URL opener or Table TSV quick-copy)
-                let chip_el = match chip {
-                    SmartActionChip::OpenUrl(url) => {
-                        let label = format!(
-                            "↗ {} · {}",
-                            s.smart_open_url,
-                            compact_url_label(&url, 34)
-                        );
-                        div()
-                            .id("smart-chip-url")
-                            .self_start()
-                            .h(px(24.0))
-                            .px(px(9.0))
-                            .rounded(px(999.0))
-                            .bg(t.accent_soft)
-                            .border_1()
-                            .border_color(t.accent)
-                            .hover(|st| st.bg(t.card_hover))
-                            .cursor(CursorStyle::PointingHand)
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(t.accent)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_smart_url(&url, cx);
-                            }))
-                            .child(label)
-                    }
-                    SmartActionChip::CopyTableTsv => div()
-                        .id("smart-chip-table")
-                        .self_start()
-                        .h(px(24.0))
-                        .px(px(9.0))
-                        .rounded(px(999.0))
-                        .bg(t.accent_soft)
-                        .border_1()
-                        .border_color(t.accent)
-                        .hover(|st| st.bg(t.card_hover))
-                        .cursor(CursorStyle::PointingHand)
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(t.accent)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_format_mode_internal(FormatMode::TableTsv, true, cx);
-                        }))
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .size(px(6.0))
-                                .rounded(px(2.0))
-                                .bg(t.accent),
-                        )
-                        .child(s.smart_table_tsv),
+            .when(has_content, |el| {
+                // Quick-export strip: 1-click Markdown / Excel TSV copy + smart URL/table chip
+                let is_table_chip = matches!(smart_chip, Some(SmartActionChip::CopyTableTsv));
+                let url_chip = match smart_chip {
+                    Some(SmartActionChip::OpenUrl(url)) => Some(url),
+                    _ => None,
                 };
                 el.child(
                     div()
                         .w_full()
                         .flex()
                         .items_center()
-                        .child(chip_el),
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .when_some(url_chip, |row, url| {
+                                    let label = format!(
+                                        "↗ {} · {}",
+                                        s.smart_open_url,
+                                        compact_url_label(&url, 28)
+                                    );
+                                    row.child(
+                                        div()
+                                            .id("smart-chip-url")
+                                            .h(px(23.0))
+                                            .px(px(8.0))
+                                            .rounded(px(999.0))
+                                            .bg(t.accent_soft)
+                                            .border_1()
+                                            .border_color(t.accent)
+                                            .hover(|st| st.bg(t.card_hover))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.accent)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_smart_url(&url, cx);
+                                            }))
+                                            .child(label),
+                                    )
+                                })
+                                .when(is_table_chip, |row| {
+                                    row.child(
+                                        div()
+                                            .id("smart-chip-table")
+                                            .h(px(23.0))
+                                            .px(px(8.0))
+                                            .rounded(px(999.0))
+                                            .bg(t.accent_soft)
+                                            .border_1()
+                                            .border_color(t.accent)
+                                            .hover(|st| st.bg(t.card_hover))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.accent)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_format_mode_internal(
+                                                    FormatMode::TableTsv,
+                                                    true,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded(px(2.0))
+                                                    .bg(t.accent),
+                                            )
+                                            .child(s.smart_table_tsv),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("btn-quick-copy-md")
+                                        .h(px(23.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.card_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .hover(|st| st.bg(t.card_hover).border_color(t.accent))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.text_secondary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_formatted_as(FormatMode::Markdown, cx);
+                                        }))
+                                        .child(s.btn_copy_markdown),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-quick-copy-tsv")
+                                        .h(px(23.0))
+                                        .px(px(8.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.card_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .hover(|st| st.bg(t.card_hover).border_color(t.accent))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.text_secondary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_formatted_as(FormatMode::TableTsv, cx);
+                                        }))
+                                        .child(s.btn_copy_tsv),
+                                ),
+                        ),
                 )
             })
             .when(show_missing_ja, |el| {
@@ -2336,67 +2967,210 @@ impl MainView {
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .when(preview_open, |el| {
-                        el.child(
+            .when(show_onboarding, |el| {
+                // 3-second zero-learning onboarding card on empty state
+                el.child(
+                    div()
+                        .id("empty-onboarding-card")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .p(px(18.0))
+                        .rounded(px(10.0))
+                        .bg(t.panel_bg)
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(12.0))
+                        .child(
                             div()
-                                .w(gpui::relative(0.44))
-                                .min_w(px(180.0))
-                                .h_full()
                                 .flex()
                                 .flex_col()
+                                .items_center()
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .w_full()
+                                        .text_size(px(15.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child(s.onboarding_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_muted)
+                                        .child(s.onboarding_subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("btn-try-sample")
+                                        .h(px(34.0))
+                                        .px(px(14.0))
+                                        .rounded(px(7.0))
+                                        .bg(t.accent)
+                                        .hover(|st| st.bg(t.accent_hover))
+                                        .cursor(CursorStyle::PointingHand)
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .gap(px(6.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.accent_text)
+                                        .when(show_tooltips, |btn| {
+                                            btn.tooltip(move |_, cx| {
+                                                let text = try_sample_tooltip.clone();
+                                                cx.new(|_| HoverTooltip { text, theme: t }).into()
+                                            })
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_sample_ocr(cx);
+                                        }))
+                                        .child(s.onboarding_try_sample),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-onboarding-open")
+                                        .h(px(34.0))
+                                        .px(px(12.0))
+                                        .rounded(px(7.0))
+                                        .bg(t.card_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .hover(|st| st.bg(t.card_hover).border_color(t.border_subtle))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .text_size(px(12.0))
+                                        .text_color(t.text_primary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_image_dialog(cx);
+                                        }))
+                                        .child(s.onboarding_shortcut_open),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(14.0))
+                                .pt(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(keycap(primary_shortcut_key, t))
                                         .child(
                                             div()
                                                 .text_size(px(11.0))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(t.text_secondary)
-                                                .flex_shrink_0()
-                                                .child(format!(
-                                                    "{} ({preview_box_count})",
-                                                    s.preview_header_title
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
                                                 .text_color(t.text_muted)
-                                                .overflow_hidden()
-                                                .child(s.preview_header_hint),
+                                                .child(primary_shortcut_label),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .w_full()
-                                        .child(self.source_preview.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(keycap("Ctrl+O", t))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(t.text_muted)
+                                                .child(s.onboarding_shortcut_open),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(keycap("Ctrl+K", t))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(t.text_muted)
+                                                .child(s.onboarding_shortcut_palette),
+                                        ),
                                 ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .h_full()
-                            .child(self.result_editor.clone()),
-                    ),
-            )
+                        ),
+                )
+            })
+            .when(!show_onboarding, |el| {
+                el.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .when(preview_open, |el| {
+                            el.child(
+                                div()
+                                    .w(gpui::relative(0.44))
+                                    .min_w(px(180.0))
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(t.text_secondary)
+                                                    .flex_shrink_0()
+                                                    .child(format!(
+                                                        "{} ({preview_box_count})",
+                                                        s.preview_header_title
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_muted)
+                                                    .overflow_hidden()
+                                                    .child(s.preview_header_hint),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .child(self.source_preview.clone()),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .child(self.result_editor.clone()),
+                        ),
+                )
+            })
     }
 
     fn render_history_sidebar(
@@ -3285,6 +4059,7 @@ impl MainView {
         let close_to_tray = self.settings.close_to_tray;
         let auto_update = self.settings.auto_check_updates;
         let current_hotkey = self.settings.capture_hotkey;
+        let sendto_reg = self.sendto_registered;
         let conflict_msg = self
             .hotkey_conflict
             .filter(|&hk| hk == current_hotkey && hk.is_enabled())
@@ -3447,6 +4222,73 @@ impl MainView {
                 )
             });
 
+        let sendto_section = div()
+            .w_full()
+            .p(px(9.0))
+            .rounded(px(7.0))
+            .bg(t.card_bg)
+            .border_1()
+            .border_color(if sendto_reg { t.success } else { t.border })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .child(s.sendto_section_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(if sendto_reg { t.success } else { t.text_muted })
+                            .child(if sendto_reg {
+                                s.sendto_status_registered
+                            } else {
+                                s.sendto_status_not_registered
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("btn-sendto-toggle")
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(if sendto_reg {
+                        t.danger_bg
+                    } else {
+                        t.accent_soft
+                    })
+                    .border_1()
+                    .border_color(if sendto_reg { t.danger } else { t.accent })
+                    .hover(|st| st.bg(t.card_hover))
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if sendto_reg { t.danger } else { t.accent })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_sendto(cx);
+                    }))
+                    .child(if sendto_reg {
+                        s.sendto_btn_unregister
+                    } else {
+                        s.sendto_btn_register
+                    }),
+            );
+
         div()
             .id("overlay-settings")
             .absolute()
@@ -3462,7 +4304,8 @@ impl MainView {
             }))
             .child(
                 div()
-                    .w(px(464.0))
+                    .w(px(476.0))
+                    .max_h(px(416.0))
                     .p(px(14.0))
                     .rounded(px(10.0))
                     .bg(t.panel_bg)
@@ -3500,49 +4343,61 @@ impl MainView {
                                     .child("✕"),
                             ),
                     )
-                    .child(hotkey_section)
-                    .child(toggle_row(
-                        "toggle-auto-copy",
-                        s.setting_auto_copy,
-                        s.setting_auto_copy_desc.into(),
-                        auto_copy,
-                        Box::new(|this, cx| {
-                            this.settings.auto_copy = !this.settings.auto_copy;
-                            this.persist_settings();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toggle_row(
-                        "toggle-quick-mode-setting",
-                        s.setting_quick_mode,
-                        s.setting_quick_mode_desc.into(),
-                        quick_mode,
-                        Box::new(|this, cx| {
-                            this.toggle_quick_mode(cx);
-                        }),
-                    ))
-                    .child(toggle_row(
-                        "toggle-close-to-tray",
-                        s.setting_close_to_tray,
-                        s.setting_close_to_tray_desc_text(current_hotkey).into(),
-                        close_to_tray,
-                        Box::new(|this, cx| {
-                            this.settings.close_to_tray = !this.settings.close_to_tray;
-                            this.persist_settings();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toggle_row(
-                        "toggle-auto-update",
-                        s.setting_auto_update,
-                        s.setting_auto_update_desc.into(),
-                        auto_update,
-                        Box::new(|this, cx| {
-                            this.settings.auto_check_updates = !this.settings.auto_check_updates;
-                            this.persist_settings();
-                            cx.notify();
-                        }),
-                    ))
+                    .child(
+                        div()
+                            .id("settings-modal-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(hotkey_section)
+                            .child(sendto_section)
+                            .child(toggle_row(
+                                "toggle-auto-copy",
+                                s.setting_auto_copy,
+                                s.setting_auto_copy_desc.into(),
+                                auto_copy,
+                                Box::new(|this, cx| {
+                                    this.settings.auto_copy = !this.settings.auto_copy;
+                                    this.persist_settings();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle_row(
+                                "toggle-quick-mode-setting",
+                                s.setting_quick_mode,
+                                s.setting_quick_mode_desc.into(),
+                                quick_mode,
+                                Box::new(|this, cx| {
+                                    this.toggle_quick_mode(cx);
+                                }),
+                            ))
+                            .child(toggle_row(
+                                "toggle-close-to-tray",
+                                s.setting_close_to_tray,
+                                s.setting_close_to_tray_desc_text(current_hotkey).into(),
+                                close_to_tray,
+                                Box::new(|this, cx| {
+                                    this.settings.close_to_tray = !this.settings.close_to_tray;
+                                    this.persist_settings();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle_row(
+                                "toggle-auto-update",
+                                s.setting_auto_update,
+                                s.setting_auto_update_desc.into(),
+                                auto_update,
+                                Box::new(|this, cx| {
+                                    this.settings.auto_check_updates =
+                                        !this.settings.auto_check_updates;
+                                    this.persist_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
                     .child(
                         div()
                             .mt(px(4.0))
@@ -4004,8 +4859,13 @@ impl Render for MainView {
                 let txt = this.result_editor.read(cx).text().to_string();
                 this.copy_to_clipboard(&txt, None, cx);
             }))
-            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
-                if this.overlay != ActiveOverlay::None && !this.is_overlay_locked() {
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                this.toggle_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.palette.open {
+                    this.close_palette(window, cx);
+                } else if this.overlay != ActiveOverlay::None && !this.is_overlay_locked() {
                     this.overlay = ActiveOverlay::None;
                     cx.notify();
                 }
@@ -4039,5 +4899,45 @@ impl Render for MainView {
             )
             .child(self.render_status_bar(t, &s))
             .children(self.render_overlay(t, &s, cx))
+            .children(if self.palette.open {
+                let items = self.build_palette_items(cx);
+                let labels = PaletteLabels {
+                    empty_message: s.palette_empty.into(),
+                    hint_navigate: s.palette_hint_navigate.into(),
+                    hint_run: s.palette_hint_run.into(),
+                    hint_close: s.palette_hint_close.into(),
+                };
+                render_command_palette(
+                    &self.palette,
+                    &items,
+                    t,
+                    labels,
+                    |this, window, cx| this.close_palette(window, cx),
+                    |this, _: &PaletteSelectPrev, _, cx| {
+                        let items = this.build_palette_items(cx);
+                        let len = filter_items(&items, this.palette.query(cx)).len();
+                        this.palette.move_selection(-1, len);
+                        cx.notify();
+                    },
+                    |this, _: &PaletteSelectNext, _, cx| {
+                        let items = this.build_palette_items(cx);
+                        let len = filter_items(&items, this.palette.query(cx)).len();
+                        this.palette.move_selection(1, len);
+                        cx.notify();
+                    },
+                    |this, pos, cx| {
+                        if this.palette.selected_index != pos {
+                            this.palette.selected_index = pos;
+                            cx.notify();
+                        }
+                    },
+                    |this, action, window, cx| {
+                        this.execute_palette_action(action, window, cx);
+                    },
+                    cx,
+                )
+            } else {
+                None
+            })
     }
 }

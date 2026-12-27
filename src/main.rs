@@ -6,6 +6,8 @@ mod history;
 mod ocr;
 mod onnx_ocr;
 mod preprocess;
+mod sample_image;
+mod sendto;
 mod settings;
 mod ui;
 mod updater;
@@ -24,7 +26,7 @@ use crate::settings::{
     StoredWindowBounds, load_settings, resolve_window_bounds,
 };
 use crate::ui::main_view::{self, MainView};
-use crate::ui::{text_area, text_input};
+use crate::ui::{command_palette, text_area, text_input};
 
 fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
     let (b, maximized) = match window.window_bounds() {
@@ -41,9 +43,10 @@ fn capture_window_bounds(window: &Window) -> StoredWindowBounds {
 }
 
 fn initial_cli_image() -> Option<PathBuf> {
-    let arg = std::env::args_os().nth(1)?;
-    let path = PathBuf::from(arg);
-    (path.is_file() && capture::is_supported_image_path(&path)).then_some(path)
+    std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .find(|path| path.is_file() && capture::is_supported_image_path(path))
 }
 
 fn main() {
@@ -54,6 +57,7 @@ fn main() {
     application().run(move |cx: &mut App| {
         text_input::register_key_bindings(cx);
         text_area::register_key_bindings(cx);
+        command_palette::register_key_bindings(cx);
         main_view::register_key_bindings(cx);
 
         let displays: Vec<(f32, f32, f32, f32)> = cx

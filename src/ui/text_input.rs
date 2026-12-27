@@ -28,6 +28,7 @@ actions!(
         Paste,
         Cut,
         Copy,
+        Submit,
         Escape,
     ]
 );
@@ -46,6 +47,7 @@ pub fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-c", Copy, Some("SnapTextInput")),
         KeyBinding::new("ctrl-v", Paste, Some("SnapTextInput")),
         KeyBinding::new("ctrl-x", Cut, Some("SnapTextInput")),
+        KeyBinding::new("enter", Submit, Some("SnapTextInput")),
         KeyBinding::new("escape", Escape, Some("SnapTextInput")),
     ]);
 }
@@ -53,6 +55,7 @@ pub fn register_key_bindings(cx: &mut App) {
 #[derive(Debug, Clone)]
 pub enum TextInputEvent {
     Changed,
+    Submit,
     Escape,
     PasteImageRequested,
 }
@@ -125,6 +128,17 @@ impl TextInput {
         self.marked_range = None;
         self.scroll_offset_x = px(0.0);
         cx.emit(TextInputEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn set_text_silent(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let next: SharedString = text.into();
+        let len = next.len();
+        self.content = next;
+        self.selected_range = len..len;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.scroll_offset_x = px(0.0);
         cx.notify();
     }
 
@@ -309,6 +323,14 @@ impl TextInput {
         } else if crate::capture::clipboard_has_image() {
             cx.emit(TextInputEvent::PasteImageRequested);
         }
+    }
+
+    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        // Guard Japanese IME composition so Enter confirms IME rather than executing palette action.
+        if self.marked_range.is_some() {
+            return;
+        }
+        cx.emit(TextInputEvent::Submit);
     }
 
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
@@ -730,6 +752,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::escape))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
