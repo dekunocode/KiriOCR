@@ -22,7 +22,10 @@ use crate::formatter::{
 };
 use crate::history::{self, HistoryEntry, HistoryStore, format_relative_time};
 use crate::ocr::{self, OcrLanguageInfo, OcrRunResult, UsedOcrEngine};
+#[cfg(not(feature = "offline"))]
 use crate::onnx_ocr::{self, ModelDownloadProgress, ModelInstallStatus};
+#[cfg(feature = "offline")]
+use crate::onnx_ocr::{self, ModelInstallStatus};
 use crate::sample_image;
 use crate::sendto;
 use crate::settings::{self, CaptureHotkey, OcrEngineMode, Settings, StoredWindowBounds};
@@ -39,9 +42,12 @@ use crate::ui::source_preview::{SourcePreviewEvent, SourcePreviewView};
 use crate::ui::text_area::{TextArea, TextAreaEvent};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme::Theme;
+#[cfg(not(feature = "offline"))]
 use crate::updater::{
     self, CURRENT_VERSION, CheckOutcome, UpdateInfo, UpdateProgress, VerifiedUpdate,
 };
+#[cfg(feature = "offline")]
+use crate::updater::{self, CURRENT_VERSION};
 use crate::ux_logic::{
     SmartActionChip, append_ocr_text, compact_url_label, compute_line_overlay_boxes,
     detect_smart_chip, rgba_to_render_image,
@@ -96,6 +102,7 @@ enum PaletteAction {
     ToggleSendTo,
     OpenOcrEngine,
     OpenSettings,
+    #[cfg(not(feature = "offline"))]
     CheckUpdates,
     ClearHistory,
 }
@@ -105,6 +112,7 @@ enum ActiveOverlay {
     None,
     OcrLangMenu,
     Settings,
+    #[cfg(not(feature = "offline"))]
     Update,
 }
 
@@ -116,6 +124,7 @@ enum StatusTone {
     Danger,
 }
 
+#[cfg(not(feature = "offline"))]
 #[derive(Debug, Clone)]
 enum UpdateModalState {
     Idle,
@@ -157,6 +166,7 @@ impl Render for HoverTooltip {
     }
 }
 
+#[cfg(not(feature = "offline"))]
 #[derive(Debug, Clone)]
 enum ModelDownloadUiState {
     Idle,
@@ -203,6 +213,7 @@ pub struct MainView {
     history: HistoryStore,
     available_langs: Vec<OcrLanguageInfo>,
     model_status: ModelInstallStatus,
+    #[cfg(not(feature = "offline"))]
     model_download_state: ModelDownloadUiState,
     active_doc: Option<OcrDocument>,
     /// Ordered OCR documents contributing to the current editor buffer (length > 1 after append).
@@ -228,7 +239,9 @@ pub struct MainView {
     status_tone: StatusTone,
     toast_seq: u64,
     copied_flash: bool,
+    #[cfg(not(feature = "offline"))]
     update_available: Option<UpdateInfo>,
+    #[cfg(not(feature = "offline"))]
     update_state: UpdateModalState,
     tray_guard: Option<TrayHotkeyGuard>,
     hotkey_conflict: Option<CaptureHotkey>,
@@ -442,6 +455,7 @@ impl MainView {
         })
         .detach();
 
+        #[cfg(not(feature = "offline"))]
         let auto_check_now = updater::should_auto_check(
             initial_settings.auto_check_updates,
             initial_settings.last_update_check_epoch,
@@ -502,6 +516,7 @@ impl MainView {
             history: history_store,
             available_langs: Vec::new(),
             model_status: initial_model_status,
+            #[cfg(not(feature = "offline"))]
             model_download_state: ModelDownloadUiState::Idle,
             active_doc: None,
             active_doc_segments: Vec::new(),
@@ -525,7 +540,9 @@ impl MainView {
             status_tone: StatusTone::Neutral,
             toast_seq: 0,
             copied_flash: false,
+            #[cfg(not(feature = "offline"))]
             update_available: None,
+            #[cfg(not(feature = "offline"))]
             update_state: UpdateModalState::Idle,
             tray_guard: Some(tray_guard),
             hotkey_conflict: None,
@@ -544,6 +561,7 @@ impl MainView {
             view.load_preview_from_history_entry(&first, cx);
         }
 
+        #[cfg(not(feature = "offline"))]
         if auto_check_now {
             view.trigger_update_check(false, cx);
         }
@@ -558,6 +576,7 @@ impl MainView {
         i18n::strings(self.settings.ui_language)
     }
 
+    #[cfg(not(feature = "offline"))]
     fn is_update_busy(&self) -> bool {
         matches!(
             self.update_state,
@@ -565,6 +584,7 @@ impl MainView {
         )
     }
 
+    #[cfg(not(feature = "offline"))]
     fn is_model_download_busy(&self) -> bool {
         matches!(
             self.model_download_state,
@@ -573,7 +593,14 @@ impl MainView {
     }
 
     fn is_overlay_locked(&self) -> bool {
-        self.is_update_busy() || self.is_model_download_busy()
+        #[cfg(not(feature = "offline"))]
+        {
+            self.is_update_busy() || self.is_model_download_busy()
+        }
+        #[cfg(feature = "offline")]
+        {
+            false
+        }
     }
 
     fn is_modal_blocking(&self) -> bool {
@@ -798,6 +825,7 @@ impl MainView {
                 keywords: "settings preferences hotkey tray 設定 ホットキー トレイ".into(),
                 enabled: true,
             },
+            #[cfg(not(feature = "offline"))]
             PaletteItem {
                 action: PaletteAction::CheckUpdates,
                 title: s.pal_check_updates.into(),
@@ -852,6 +880,7 @@ impl MainView {
                 self.overlay = ActiveOverlay::Settings;
                 cx.notify();
             }
+            #[cfg(not(feature = "offline"))]
             PaletteAction::CheckUpdates => {
                 let trigger = self.update_available.is_none();
                 self.open_update_modal(trigger, cx);
@@ -1863,6 +1892,7 @@ impl MainView {
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn start_model_download(&mut self, cx: &mut Context<Self>) {
         if self.is_model_download_busy() || self.is_ocr_running {
             return;
@@ -1943,18 +1973,28 @@ impl MainView {
     }
 
     fn delete_cached_models(&mut self, cx: &mut Context<Self>) {
-        if self.is_model_download_busy() || self.is_ocr_running {
+        if self.is_overlay_locked() || self.is_ocr_running {
             return;
         }
         match onnx_ocr::delete_models() {
             Ok(()) => {
                 self.model_status = onnx_ocr::check_model_status();
-                self.model_download_state = ModelDownloadUiState::Idle;
+                #[cfg(not(feature = "offline"))]
+                {
+                    self.model_download_state = ModelDownloadUiState::Idle;
+                }
                 let msg = self.strings().model_deleted_toast;
                 self.set_toast(msg, StatusTone::Warning, cx);
             }
             Err(err) => {
-                self.model_download_state = ModelDownloadUiState::Error(err);
+                #[cfg(not(feature = "offline"))]
+                {
+                    self.model_download_state = ModelDownloadUiState::Error(err);
+                }
+                #[cfg(feature = "offline")]
+                {
+                    self.set_toast(err, StatusTone::Danger, cx);
+                }
                 cx.notify();
             }
         }
@@ -1963,6 +2003,7 @@ impl MainView {
     // ========================================================================
     // Self-Updater Flow (BoardDesk WinHTTP + BCrypt SHA-256)
     // ========================================================================
+    #[cfg(not(feature = "offline"))]
     fn open_update_modal(&mut self, trigger_check: bool, cx: &mut Context<Self>) {
         self.overlay = ActiveOverlay::Update;
         if trigger_check && !self.is_update_busy() {
@@ -1976,6 +2017,7 @@ impl MainView {
         cx.notify();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn trigger_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if self.is_update_busy() {
             return;
@@ -2022,6 +2064,7 @@ impl MainView {
         .detach();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn start_self_update(&mut self, info: UpdateInfo, cx: &mut Context<Self>) {
         if self.is_update_busy() {
             return;
@@ -2089,6 +2132,7 @@ impl MainView {
         .detach();
     }
 
+    #[cfg(not(feature = "offline"))]
     fn apply_verified_update_and_restart(&mut self, verified: VerifiedUpdate, cx: &mut Context<Self>) {
         match updater::swap_executable(&verified.exe_path, &verified.part_path, &verified.old_path)
         {
@@ -2153,8 +2197,10 @@ impl MainView {
     }
 
     fn render_toolbar(&self, t: Theme, s: &Strings, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(not(feature = "offline"))]
         let has_update = self.update_available.is_some();
         let show_tooltips = self.overlay == ActiveOverlay::None && !self.palette.open;
+        #[cfg(not(feature = "offline"))]
         let update_tooltip: SharedString = match &self.update_available {
             Some(info) => format!("{} (v{})", s.update_available_prefix, info.version).into(),
             None => format!("{} (v{CURRENT_VERSION})", s.tooltip_update).into(),
@@ -2513,49 +2559,64 @@ impl MainView {
                             }))
                             .child("⚙"),
                     )
-                    .child(
-                        div()
-                            .id("btn-open-updater")
-                            .relative()
-                            .size(px(28.0))
-                            .rounded(px(6.0))
-                            .bg(if has_update { t.accent_soft } else { t.card_bg })
-                            .border_1()
-                            .border_color(if has_update || self.overlay == ActiveOverlay::Update {
-                                t.accent
-                            } else {
-                                t.border
-                            })
-                            .hover(|st| st.bg(t.card_hover).border_color(t.accent))
-                            .cursor(CursorStyle::PointingHand)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(13.5))
-                            .text_color(if has_update { t.accent } else { t.text_secondary })
-                            .when(show_tooltips, |el| {
-                                el.tooltip(move |_, cx| {
-                                    let text = update_tooltip.clone();
-                                    cx.new(|_| HoverTooltip { text, theme: t }).into()
-                                })
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let trigger = this.update_available.is_none();
-                                this.open_update_modal(trigger, cx);
-                            }))
-                            .child("↻")
-                            .when(has_update, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(3.0))
-                                        .right(px(3.0))
-                                        .size(px(5.0))
-                                        .rounded(px(999.0))
-                                        .bg(t.accent),
-                                )
-                            }),
-                    ),
+                    .when(cfg!(not(feature = "offline")), |el| {
+                        #[cfg(not(feature = "offline"))]
+                        {
+                            el.child(
+                                div()
+                                    .id("btn-open-updater")
+                                    .relative()
+                                    .size(px(28.0))
+                                    .rounded(px(6.0))
+                                    .bg(if has_update { t.accent_soft } else { t.card_bg })
+                                    .border_1()
+                                    .border_color(
+                                        if has_update || self.overlay == ActiveOverlay::Update {
+                                            t.accent
+                                        } else {
+                                            t.border
+                                        },
+                                    )
+                                    .hover(|st| st.bg(t.card_hover).border_color(t.accent))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(13.5))
+                                    .text_color(if has_update {
+                                        t.accent
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .when(show_tooltips, |el| {
+                                        el.tooltip(move |_, cx| {
+                                            let text = update_tooltip.clone();
+                                            cx.new(|_| HoverTooltip { text, theme: t }).into()
+                                        })
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let trigger = this.update_available.is_none();
+                                        this.open_update_modal(trigger, cx);
+                                    }))
+                                    .child("↻")
+                                    .when(has_update, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(3.0))
+                                                .right(px(3.0))
+                                                .size(px(5.0))
+                                                .rounded(px(999.0))
+                                                .bg(t.accent),
+                                        )
+                                    }),
+                            )
+                        }
+                        #[cfg(feature = "offline")]
+                        {
+                            el
+                        }
+                    }),
             )
     }
 
@@ -3532,6 +3593,7 @@ impl MainView {
             ActiveOverlay::None => None,
             ActiveOverlay::OcrLangMenu => Some(self.render_ocr_lang_modal(t, s, cx).into_any_element()),
             ActiveOverlay::Settings => Some(self.render_settings_modal(t, s, cx).into_any_element()),
+            #[cfg(not(feature = "offline"))]
             ActiveOverlay::Update => Some(self.render_update_modal(t, s, cx).into_any_element()),
         }
     }
@@ -3542,7 +3604,7 @@ impl MainView {
         s: &Strings,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let busy = self.is_model_download_busy();
+        let busy = self.is_overlay_locked();
         let current_engine = self.settings.ocr_engine;
         let current_lang = self.settings.ocr_language.clone();
         let is_auto_lang = current_lang.eq_ignore_ascii_case("auto") || current_lang.is_empty();
@@ -3570,6 +3632,7 @@ impl MainView {
             ),
         ];
 
+        #[cfg(not(feature = "offline"))]
         let model_section: gpui::AnyElement = match &self.model_download_state {
             ModelDownloadUiState::Downloading {
                 file_index,
@@ -3776,6 +3839,103 @@ impl MainView {
                         .into_any_element()
                 }
             },
+        };
+
+        #[cfg(feature = "offline")]
+        let model_section: gpui::AnyElement = match &self.model_status {
+            ModelInstallStatus::Installed { total_bytes } => div()
+                .p(px(10.0))
+                .rounded(px(7.0))
+                .bg(t.card_bg)
+                .border_1()
+                .border_color(t.success)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.success)
+                                .child(format!(
+                                    "✓ {} ({:.1} MB)",
+                                    s.model_status_installed,
+                                    *total_bytes as f64 / 1_048_576.0
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("btn-model-delete")
+                                .flex_shrink_0()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(t.danger_bg)
+                                .border_1()
+                                .border_color(t.danger)
+                                .hover(|st| st.bg(t.danger).text_color(gpui::rgb(0xffffff)))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(10.5))
+                                .text_color(t.danger)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.delete_cached_models(cx);
+                                }))
+                                .child(s.model_btn_delete),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(t.text_muted)
+                        .child(format!(
+                            "{}: {}",
+                            s.model_cache_label,
+                            truncate_chars(&cache_dir_str, 58)
+                        )),
+                )
+                .into_any_element(),
+            ModelInstallStatus::NotInstalled | ModelInstallStatus::Incomplete { .. } => {
+                let status_line = match &self.model_status {
+                    ModelInstallStatus::Incomplete { present, total } => {
+                        format!("{} ({present}/{total})", s.model_status_incomplete)
+                    }
+                    _ => s.model_status_not_installed.to_string(),
+                };
+                div()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(t.card_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(t.text_secondary)
+                            .child(status_line),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .child(format!(
+                                "{}: {}",
+                                s.model_cache_label,
+                                truncate_chars(&cache_dir_str, 58)
+                            )),
+                    )
+                    .into_any_element()
+            }
         };
 
         div()
@@ -4057,6 +4217,7 @@ impl MainView {
         let auto_copy = self.settings.auto_copy;
         let quick_mode = self.settings.quick_mode;
         let close_to_tray = self.settings.close_to_tray;
+        #[cfg(not(feature = "offline"))]
         let auto_update = self.settings.auto_check_updates;
         let current_hotkey = self.settings.capture_hotkey;
         let sendto_reg = self.sendto_registered;
@@ -4385,18 +4546,27 @@ impl MainView {
                                     cx.notify();
                                 }),
                             ))
-                            .child(toggle_row(
-                                "toggle-auto-update",
-                                s.setting_auto_update,
-                                s.setting_auto_update_desc.into(),
-                                auto_update,
-                                Box::new(|this, cx| {
-                                    this.settings.auto_check_updates =
-                                        !this.settings.auto_check_updates;
-                                    this.persist_settings();
-                                    cx.notify();
-                                }),
-                            )),
+                            .when(cfg!(not(feature = "offline")), |el| {
+                                #[cfg(not(feature = "offline"))]
+                                {
+                                    el.child(toggle_row(
+                                        "toggle-auto-update",
+                                        s.setting_auto_update,
+                                        s.setting_auto_update_desc.into(),
+                                        auto_update,
+                                        Box::new(|this, cx| {
+                                            this.settings.auto_check_updates =
+                                                !this.settings.auto_check_updates;
+                                            this.persist_settings();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                }
+                                #[cfg(feature = "offline")]
+                                {
+                                    el
+                                }
+                            }),
                     )
                     .child(
                         div()
@@ -4447,6 +4617,7 @@ impl MainView {
             )
     }
 
+    #[cfg(not(feature = "offline"))]
     fn render_update_modal(
         &self,
         t: Theme,

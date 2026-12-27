@@ -10,7 +10,66 @@ mod sample_image;
 mod sendto;
 mod settings;
 mod ui;
+#[cfg(not(feature = "offline"))]
 mod updater;
+#[cfg(feature = "offline")]
+mod updater {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    pub fn current_epoch_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err("Only https:// or http:// URLs can be opened.".into());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "shell32")]
+            unsafe extern "system" {
+                fn ShellExecuteW(
+                    hwnd: isize,
+                    lp_operation: *const u16,
+                    lp_file: *const u16,
+                    lp_parameters: *const u16,
+                    lp_directory: *const u16,
+                    n_show_cmd: i32,
+                ) -> isize;
+            }
+            const SW_SHOWNORMAL: i32 = 1;
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+            let res = unsafe {
+                ShellExecuteW(
+                    0,
+                    op.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if res <= 32 {
+                return Err(format!("Failed to open browser (code {res})"));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(url)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Failed to open browser: {e}"))
+        }
+    }
+}
 mod ux_logic;
 mod win32;
 
@@ -50,6 +109,7 @@ fn initial_cli_image() -> Option<PathBuf> {
 }
 
 fn main() {
+    #[cfg(not(feature = "offline"))]
     updater::cleanup_old_binary();
     let initial_settings = load_settings();
     let initial_image = initial_cli_image();

@@ -5,7 +5,10 @@
 //!   under `%LOCALAPPDATA%\KiriOCR\models\ppocrv6_small\`.
 //! - Downloads on demand via WinHTTP + BCrypt SHA-256 verification (reusing `src/updater.rs`).
 
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(not(feature = "offline"))]
+use std::fs::OpenOptions;
+#[cfg(not(feature = "offline"))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -15,18 +18,23 @@ use pure_onnx_ocr::{OcrEngine as PureOcrEngine, OcrEngineBuilder, OcrResult as P
 
 use crate::formatter::{OcrDocument, OcrLineBox, OcrWordBox};
 use crate::preprocess::{PreprocessConfig, preprocess_rgba};
+#[cfg(not(feature = "offline"))]
 use crate::updater::{self, DOWNLOAD_TIMEOUT_MS};
 
 pub const MODEL_PACK_ID: &str = "ppocrv6_small";
+#[cfg(not(feature = "offline"))]
 const MAX_MODEL_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MIN_CONFIDENCE: f32 = 0.20;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ModelFileSpec {
     pub relative_path: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub display_name: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub url: &'static str,
     pub expected_bytes: u64,
+    #[cfg(not(feature = "offline"))]
     pub sha256: &'static str,
 }
 
@@ -34,34 +42,47 @@ pub struct ModelFileSpec {
 pub const MODEL_FILES: &[ModelFileSpec] = &[
     ModelFileSpec {
         relative_path: "det/inference.onnx",
+        #[cfg(not(feature = "offline"))]
         display_name: "det/inference.onnx",
+        #[cfg(not(feature = "offline"))]
         url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx",
         expected_bytes: 9_880_512,
+        #[cfg(not(feature = "offline"))]
         sha256: "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
     },
     ModelFileSpec {
         relative_path: "det/inference.yml",
+        #[cfg(not(feature = "offline"))]
         display_name: "det/inference.yml",
+        #[cfg(not(feature = "offline"))]
         url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.yml",
         expected_bytes: 885,
+        #[cfg(not(feature = "offline"))]
         sha256: "193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516",
     },
     ModelFileSpec {
         relative_path: "rec/inference.onnx",
+        #[cfg(not(feature = "offline"))]
         display_name: "rec/inference.onnx",
+        #[cfg(not(feature = "offline"))]
         url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx",
         expected_bytes: 21_159_378,
+        #[cfg(not(feature = "offline"))]
         sha256: "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
     },
     ModelFileSpec {
         relative_path: "rec/inference.yml",
+        #[cfg(not(feature = "offline"))]
         display_name: "rec/inference.yml (50-lang dict)",
+        #[cfg(not(feature = "offline"))]
         url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml",
         expected_bytes: 150_579,
+        #[cfg(not(feature = "offline"))]
         sha256: "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",
     },
 ];
 
+#[cfg(any(not(feature = "offline"), test))]
 pub fn total_model_pack_bytes() -> u64 {
     MODEL_FILES.iter().map(|f| f.expected_bytes).sum()
 }
@@ -136,6 +157,7 @@ pub fn is_model_installed() -> bool {
     check_model_status().is_installed()
 }
 
+#[cfg(not(feature = "offline"))]
 #[derive(Debug, Clone)]
 pub enum ModelDownloadProgress {
     Downloading {
@@ -157,10 +179,12 @@ pub enum ModelDownloadProgress {
 }
 
 /// Downloads and SHA-256-verifies all PP-OCRv6 Small model files into `%LOCALAPPDATA%\KiriOCR\models\ppocrv6_small\`.
+#[cfg(not(feature = "offline"))]
 pub fn download_models(mut on_progress: impl FnMut(ModelDownloadProgress)) -> Result<u64, String> {
     download_models_to(&model_pack_dir(), &mut on_progress)
 }
 
+#[cfg(not(feature = "offline"))]
 pub fn download_models_to(
     pack_dir: &Path,
     on_progress: &mut impl FnMut(ModelDownloadProgress),
@@ -312,9 +336,14 @@ pub fn invalidate_cached_engine() {
 
 fn build_engine_from_dir(pack_dir: &Path) -> Result<PureOcrEngine, String> {
     if !check_model_status_in(pack_dir).is_installed() {
+        #[cfg(not(feature = "offline"))]
         return Err(
             "PP-OCR models are not downloaded yet. Open the OCR engine menu to download them."
                 .into(),
+        );
+        #[cfg(feature = "offline")]
+        return Err(
+            "PP-OCR models are not installed locally in the model cache directory.".into(),
         );
     }
     let det_dir = pack_dir.join("det");
@@ -613,6 +642,7 @@ mod tests {
         assert_eq!(tsv, "品名\t金額\nりんご\t300円");
     }
 
+    #[cfg(not(feature = "offline"))]
     fn levenshtein_chars(a: &str, b: &str) -> usize {
         let av: Vec<char> = a.chars().collect();
         let bv: Vec<char> = b.chars().collect();
@@ -629,6 +659,7 @@ mod tests {
         prev[bv.len()]
     }
 
+    #[cfg(not(feature = "offline"))]
     fn char_accuracy(expected: &str, actual: &str) -> f64 {
         let max_len = expected.chars().count().max(actual.chars().count());
         if max_len == 0 {
@@ -638,6 +669,7 @@ mod tests {
         ((max_len.saturating_sub(dist)) as f64 / max_len as f64) * 100.0
     }
 
+    #[cfg(not(feature = "offline"))]
     #[test]
     #[ignore = "Downloads PP-OCRv6 Small models and benchmarks real preprocessing variants"]
     fn bench_real_ppocr_and_windows_preprocessing() {

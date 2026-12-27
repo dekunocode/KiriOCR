@@ -32,7 +32,7 @@ pub struct PreprocessConfig {
 
 impl PreprocessConfig {
     /// No-op preprocessing (raw image, only clamped to `max_dim`), used in benchmarks/tests.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "offline")))]
     pub fn raw(max_dim: u32) -> Self {
         Self {
             max_dim: max_dim.max(256),

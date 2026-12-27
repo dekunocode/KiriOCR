@@ -105,6 +105,7 @@ pub struct Strings {
     pub pal_sendto_sub: &'static str,
     pub pal_ocr_engine: &'static str,
     pub pal_settings: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub pal_check_updates: &'static str,
     pub pal_clear_history: &'static str,
     pub history_title: &'static str,
@@ -134,11 +135,16 @@ pub struct Strings {
     pub model_status_not_installed: &'static str,
     pub model_status_incomplete: &'static str,
     pub model_status_installed: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub model_btn_download: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub model_btn_retry: &'static str,
     pub model_btn_delete: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub model_downloading: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub model_verifying: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub model_downloaded_toast: &'static str,
     pub model_deleted_toast: &'static str,
     pub model_cache_label: &'static str,
@@ -150,22 +156,37 @@ pub struct Strings {
     pub setting_auto_copy: &'static str,
     pub setting_auto_copy_desc: &'static str,
     pub setting_close_to_tray: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub setting_auto_update: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub setting_auto_update_desc: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub tooltip_update: &'static str,
     pub tooltip_settings: &'static str,
     pub tooltip_ocr_engine: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_title: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_checking: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_up_to_date: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_available_prefix: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_download_now: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_open_page: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_recheck: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_downloading: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_verifying: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_ready: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_restart_now: &'static str,
+    #[cfg(not(feature = "offline"))]
     pub update_no_self_asset: &'static str,
     pub source_clipboard: &'static str,
     pub source_region_prefix: &'static str,
@@ -277,6 +298,7 @@ pub fn strings(lang: UiLanguage) -> Strings {
             pal_sendto_sub: "右クリック「送る」から画像ファイルを即時 OCR",
             pal_ocr_engine: "OCR エンジン・PP-OCR モデル管理を開く",
             pal_settings: "設定を開く",
+            #[cfg(not(feature = "offline"))]
             pal_check_updates: "アップデートを確認",
             pal_clear_history: "ピン留め以外の履歴をすべて削除",
             history_title: "履歴",
@@ -303,14 +325,22 @@ pub fn strings(lang: UiLanguage) -> Strings {
             ocr_engine_windows: "Windows 標準 OCR（前処理強化）",
             ocr_engine_windows_desc: "モデル不要・超高速（小文字拡大・ダーク反転・余白パディング適用）",
             model_section_title: "PP-OCRv6 ローカルモデル（SHA-256 検証付き）",
+            #[cfg(not(feature = "offline"))]
             model_status_not_installed: "未導入（約 31 MB · ワンクリック自動取得・以後は完全オフライン）",
+            #[cfg(feature = "offline")]
+            model_status_not_installed: "未導入（ローカル配置で有効 · 未配置時は Windows OCR を自動使用）",
             model_status_incomplete: "一部ファイルが未完了です",
             model_status_installed: "導入済み · オフライン利用可能",
+            #[cfg(not(feature = "offline"))]
             model_btn_download: "モデルを自動ダウンロード (SHA-256検証)",
+            #[cfg(not(feature = "offline"))]
             model_btn_retry: "再試行",
             model_btn_delete: "キャッシュ削除",
+            #[cfg(not(feature = "offline"))]
             model_downloading: "ダウンロード中",
+            #[cfg(not(feature = "offline"))]
             model_verifying: "SHA-256 検証中",
+            #[cfg(not(feature = "offline"))]
             model_downloaded_toast: "PP-OCRv6 モデルの導入と SHA-256 検証が完了しました",
             model_deleted_toast: "PP-OCRv6 モデルキャッシュを削除しました",
             model_cache_label: "保存先",
@@ -322,22 +352,37 @@ pub fn strings(lang: UiLanguage) -> Strings {
             setting_auto_copy: "OCR 完了時に自動でコピー",
             setting_auto_copy_desc: "切り抜き・貼付・モード切替時に整形後テキストを自動コピーします",
             setting_close_to_tray: "✕ ボタンでタスクトレイに格納",
+            #[cfg(not(feature = "offline"))]
             setting_auto_update: "起動時に更新を自動確認（24時間間隔）",
+            #[cfg(not(feature = "offline"))]
             setting_auto_update_desc: "GitHub Releases から最新バージョンを確認します",
+            #[cfg(not(feature = "offline"))]
             tooltip_update: "更新を確認",
             tooltip_settings: "設定",
             tooltip_ocr_engine: "OCR エンジン・PP-OCR モデル管理",
+            #[cfg(not(feature = "offline"))]
             update_title: "アップデート",
+            #[cfg(not(feature = "offline"))]
             update_checking: "最新バージョンを確認しています...",
+            #[cfg(not(feature = "offline"))]
             update_up_to_date: "最新バージョンをお使いです。",
+            #[cfg(not(feature = "offline"))]
             update_available_prefix: "新しいバージョンが利用可能です",
+            #[cfg(not(feature = "offline"))]
             update_download_now: "今すぐ更新 (SHA-256検証)",
+            #[cfg(not(feature = "offline"))]
             update_open_page: "ダウンロードページを開く",
+            #[cfg(not(feature = "offline"))]
             update_recheck: "再確認",
+            #[cfg(not(feature = "offline"))]
             update_downloading: "ダウンロード中...",
+            #[cfg(not(feature = "offline"))]
             update_verifying: "SHA-256 チェックサムを検証中...",
+            #[cfg(not(feature = "offline"))]
             update_ready: "検証完了！再起動して新バージョンを適用できます。",
+            #[cfg(not(feature = "offline"))]
             update_restart_now: "再起動して適用",
+            #[cfg(not(feature = "offline"))]
             update_no_self_asset: "このリリースには自動更新用アセットが含まれていません。配布ページからダウンロードしてください。",
             source_clipboard: "クリップボード",
             source_region_prefix: "画面範囲",
@@ -446,6 +491,7 @@ pub fn strings(lang: UiLanguage) -> Strings {
             pal_sendto_sub: "Right-click any image → Send to → KiriOCR",
             pal_ocr_engine: "Open OCR Engine & PP-OCR Model Cache",
             pal_settings: "Open Settings",
+            #[cfg(not(feature = "offline"))]
             pal_check_updates: "Check for Updates",
             pal_clear_history: "Clear Unpinned History",
             history_title: "History",
@@ -461,7 +507,10 @@ pub fn strings(lang: UiLanguage) -> Strings {
             status_snip_cancelled: "Screen snip cancelled",
             ocr_lang_auto: "Auto",
             ocr_lang_title: "Windows OCR Language (Fallback)",
+            #[cfg(not(feature = "offline"))]
             ocr_lang_missing_ja: "Japanese OCR pack not installed (download PP-OCR model or add Japanese in Windows Settings)",
+            #[cfg(feature = "offline")]
+            ocr_lang_missing_ja: "Japanese OCR pack not installed (place PP-OCR models locally or add Japanese in Windows Settings)",
             ocr_lang_none: "No Windows OCR language packs found",
             ocr_engine_modal_title: "OCR Engine & Local Models",
             ocr_engine_section: "Recognition Engine",
@@ -472,14 +521,22 @@ pub fn strings(lang: UiLanguage) -> Strings {
             ocr_engine_windows: "Windows Built-in OCR (Enhanced)",
             ocr_engine_windows_desc: "Zero-download & fast (with small-text upscale, dark inversion & padding)",
             model_section_title: "PP-OCRv6 Local Model Cache (SHA-256 Verified)",
+            #[cfg(not(feature = "offline"))]
             model_status_not_installed: "Not installed (~31 MB · 1-click download, then 100% offline)",
+            #[cfg(feature = "offline")]
+            model_status_not_installed: "Not installed (place models locally to enable; falls back to Windows OCR)",
             model_status_incomplete: "Incomplete model cache",
             model_status_installed: "Installed · Ready for offline OCR",
+            #[cfg(not(feature = "offline"))]
             model_btn_download: "Download Models (SHA-256 Verified)",
+            #[cfg(not(feature = "offline"))]
             model_btn_retry: "Retry",
             model_btn_delete: "Delete Cache",
+            #[cfg(not(feature = "offline"))]
             model_downloading: "Downloading",
+            #[cfg(not(feature = "offline"))]
             model_verifying: "Verifying SHA-256",
+            #[cfg(not(feature = "offline"))]
             model_downloaded_toast: "PP-OCRv6 models downloaded and SHA-256 verified",
             model_deleted_toast: "PP-OCRv6 model cache deleted",
             model_cache_label: "Cache",
@@ -491,22 +548,37 @@ pub fn strings(lang: UiLanguage) -> Strings {
             setting_auto_copy: "Auto-copy after OCR",
             setting_auto_copy_desc: "Automatically copy formatted text after capture or mode switch",
             setting_close_to_tray: "Minimize to tray on close (✕)",
+            #[cfg(not(feature = "offline"))]
             setting_auto_update: "Auto-check updates on startup (24h)",
+            #[cfg(not(feature = "offline"))]
             setting_auto_update_desc: "Check GitHub Releases for newer versions once per day",
+            #[cfg(not(feature = "offline"))]
             tooltip_update: "Check for updates",
             tooltip_settings: "Settings",
             tooltip_ocr_engine: "OCR Engine & PP-OCR Model Cache",
+            #[cfg(not(feature = "offline"))]
             update_title: "Updates",
+            #[cfg(not(feature = "offline"))]
             update_checking: "Checking for updates...",
+            #[cfg(not(feature = "offline"))]
             update_up_to_date: "You are on the latest version.",
+            #[cfg(not(feature = "offline"))]
             update_available_prefix: "New version available",
+            #[cfg(not(feature = "offline"))]
             update_download_now: "Update Now (SHA-256 verified)",
+            #[cfg(not(feature = "offline"))]
             update_open_page: "Open Download Page",
+            #[cfg(not(feature = "offline"))]
             update_recheck: "Check Again",
+            #[cfg(not(feature = "offline"))]
             update_downloading: "Downloading...",
+            #[cfg(not(feature = "offline"))]
             update_verifying: "Verifying SHA-256 checksum...",
+            #[cfg(not(feature = "offline"))]
             update_ready: "Verified! Restart now to apply the new version.",
+            #[cfg(not(feature = "offline"))]
             update_restart_now: "Restart & Apply",
+            #[cfg(not(feature = "offline"))]
             update_no_self_asset: "This release does not include self-update assets. Please download from the release page.",
             source_clipboard: "Clipboard",
             source_region_prefix: "Region",
